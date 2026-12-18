@@ -1071,4 +1071,49 @@ public class HybridApkBuilderAcceptanceTest {
         assertEquals("native_git_packfile", r3.getString("transport"));
         assertEquals("ffffffffffffffffffffffffffffffffffffffff", r3.getString("commit_sha"));
     }
+
+    @Test
+    public void test21_publicDebugKeystoresAllowedWhilePrivateSecretsBlocked() throws Exception {
+        // Public debug/test keystores must be permitted for GitHub push & re-import
+        assertFalse(ProjectManagerAndScaffolder.isBlockedSecret("app/testkey_untrusted.jks"));
+        assertFalse(ProjectManagerAndScaffolder.isBlockedSecret("app/debug.keystore"));
+        assertFalse(ProjectManagerAndScaffolder.isBlockedSecret("app/testkey.jks"));
+        assertFalse(ProjectManagerAndScaffolder.isBlockedSecret("testkey_untrusted.jks"));
+
+        // Private release keystores, signing dirs, and credential files must stay strictly blocked
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret("app/release.jks"));
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret("app/prod_signing.keystore"));
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret("app/upload_key.p12"));
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret("keystore.properties"));
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret(".signing/testkey_untrusted.jks"));
+
+        JSONObject proj = mProjects.createProject("user_keys", "KeyFilterApp", "com.test.keys", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/testkey_untrusted.jks"), "public-debug-jks");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/release.jks"), "private-release-jks");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "local.properties"), "sdk.dir=/tmp/sdk");
+
+        List<JSONObject> gitFiles = mProjects.listAllProjectFilesForGit(projDir);
+        boolean sawPublicDebugKey = false;
+        boolean sawPrivateReleaseKey = false;
+        boolean sawLocalProps = false;
+        for (JSONObject f : gitFiles) {
+            String p = f.optString("path");
+            if ("app/testkey_untrusted.jks".equals(p)) sawPublicDebugKey = true;
+            if ("app/release.jks".equals(p)) sawPrivateReleaseKey = true;
+            if ("local.properties".equals(p)) sawLocalProps = true;
+        }
+        assertTrue("Expected app/testkey_untrusted.jks to be included for GitHub staging", sawPublicDebugKey);
+        assertFalse("Expected app/release.jks to remain blocked", sawPrivateReleaseKey);
+        assertFalse("Expected local.properties to remain excluded", sawLocalProps);
+
+        // resolveSafeProjectFile must allow testkey_untrusted.jks and reject release.jks
+        assertTrue(mProjects.resolveSafeProjectFile(projDir, "app/testkey_untrusted.jks").isFile());
+        try {
+            mProjects.resolveSafeProjectFile(projDir, "app/release.jks");
+            fail("Expected SecurityException for private release keystore");
+        } catch (SecurityException expected) {
+            // expected
+        }
+    }
 }

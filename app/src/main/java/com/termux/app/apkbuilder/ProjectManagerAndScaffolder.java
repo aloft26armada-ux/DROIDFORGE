@@ -42,6 +42,19 @@ public final class ProjectManagerAndScaffolder {
         ".jks", ".keystore", ".p12", ".pfx", ".bks"
     ));
 
+    private static final Set<String> PUBLIC_DEBUG_KEYSTORE_NAMES = new HashSet<>(Arrays.asList(
+        "testkey_untrusted.jks",
+        "testkey_untrusted.keystore",
+        "debug.keystore",
+        "debug.jks",
+        "android_debug.keystore",
+        "androiddebug.keystore",
+        "testkey.jks",
+        "testkey.keystore",
+        "test.jks",
+        "test.keystore"
+    ));
+
     private final ApkBuilderDatabaseHelper mDb;
     private final File mProjectsRoot;
 
@@ -744,7 +757,8 @@ public final class ProjectManagerAndScaffolder {
                 }
                 walkFilesUnlimited(root, k, out, visitedDirs, depth + 1);
             } else {
-                if (isBlockedSecret(n) || "local.properties".equals(n)) continue;
+                String relForCheck = getRelativePath(root, k);
+                if (isBlockedSecret(relForCheck) || "local.properties".equals(n)) continue;
                 try {
                     JSONObject o = new JSONObject();
                     o.put("path", getRelativePath(root, k));
@@ -777,7 +791,7 @@ public final class ProjectManagerAndScaffolder {
                 }
                 walkFiles(root, k, out, depth + 1);
             } else {
-                if (isBlockedSecret(n)) continue;
+                if (isBlockedSecret(getRelativePath(root, k))) continue;
                 try {
                     JSONObject o = new JSONObject();
                     o.put("path", getRelativePath(root, k));
@@ -888,9 +902,26 @@ public final class ProjectManagerAndScaffolder {
         }
     }
 
+    public static boolean isPublicDebugKeystore(@NonNull String nameOrPath) {
+        String norm = nameOrPath.replace('\\', '/').toLowerCase(Locale.US);
+        // Never treat files inside private signing directories as public debug keystores
+        if (norm.startsWith(".signing/") || norm.contains("/.signing/")
+                || norm.contains("apkbuilder_private_keys/")) {
+            return false;
+        }
+        int slash = norm.lastIndexOf('/');
+        String base = slash >= 0 ? norm.substring(slash + 1) : norm;
+        if (PUBLIC_DEBUG_KEYSTORE_NAMES.contains(base)) {
+            return true;
+        }
+        return (base.endsWith(".jks") || base.endsWith(".keystore"))
+            && (base.contains("untrusted") || base.startsWith("testkey") || base.contains("debug_test"));
+    }
+
     public static boolean isBlockedSecret(@NonNull String nameOrPath) {
-        String lower = nameOrPath.toLowerCase(Locale.US);
+        String lower = nameOrPath.replace('\\', '/').toLowerCase(Locale.US);
         if (lower.endsWith("keystore.properties")) return true;
+        if (isPublicDebugKeystore(lower)) return false;
         for (String ext : SECRET_EXTENSIONS) {
             if (lower.endsWith(ext)) return true;
         }
