@@ -1,0 +1,928 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#000000" />
+  <title>Hybrid Android APK Builder Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Sidebar Drawer & Tap-Outside Backdrop -->
+    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-badge">APK</div>
+        <div>
+          <div class="brand-title">Hybrid APK Studio</div>
+          <div class="brand-sub">Global Cache · Real Gradle</div>
+        </div>
+      </div>
+
+      <div class="active-project-box">
+        <label class="micro-label">ACTIVE PROJECT</label>
+        <select id="globalProjectSelect" class="select-input"></select>
+      </div>
+
+      <nav class="nav-list" id="desktopNav">
+        <button class="nav-item active" data-view="dashboard"><span>📊</span> Dashboard</button>
+        <button class="nav-item" data-view="projects"><span>📁</span> Projects</button>
+        <button class="nav-item" data-view="visual"><span>🎨</span> Visual Builder</button>
+        <button class="nav-item" data-view="editor"><span>💻</span> Code Editor</button>
+        <button class="nav-item" data-view="build"><span>⚙️</span> Build Center</button>
+        <button class="nav-item" data-view="resources"><span>📦</span> Resource Manager</button>
+        <button class="nav-item" data-view="exports"><span>🔐</span> Keystores and Signing</button>
+        <button class="nav-item" data-view="templates"><span>🧩</span> Templates</button>
+        <button class="nav-item" data-view="ai"><span>✨</span> AI Assistant</button>
+        <button class="nav-item" data-view="settings"><span>🔧</span> Settings</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="btn btn-ghost btn-sm" id="btnOpenTerminal">⌘ Termux Shell</button>
+        <button class="btn btn-ghost btn-sm" id="btnThemeToggle">☀/☾ Theme</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Column -->
+    <div class="main-col">
+      <!-- Top Header + Global Build Resource Status Indicator -->
+      <header class="topbar">
+        <div class="topbar-row">
+          <div class="topbar-left">
+            <button type="button" class="icon-btn mobile-only" id="btnMenuToggle" aria-label="Menu" aria-expanded="false" aria-controls="sidebar">☰</button>
+            <h1 id="pageTitle" class="page-title">Dashboard</h1>
+            <span class="pill pill-blue" id="sseBadge">SSE Live</span>
+          </div>
+          <div class="topbar-actions">
+            <button class="btn btn-primary btn-sm" id="btnQuickBuild">▶ Build APK</button>
+            <button class="btn btn-ghost btn-sm mobile-only" id="btnThemeToggleMobile">☾</button>
+          </div>
+        </div>
+
+        <!-- Live Background Build Banner (visible across all tabs while building) -->
+        <div class="bg-build-banner" id="bgBuildBanner" style="display:none" role="button" tabindex="0">
+          <div class="bg-build-banner-left">
+            <span class="dot dot-amber pulse-dot"></span>
+            <strong id="bgBuildBannerTitle">Background build running...</strong>
+            <span class="muted" id="bgBuildBannerDetail">Safe to switch apps or lock screen</span>
+          </div>
+          <div class="bg-build-banner-right">
+            <span class="pill pill-amber mono" id="bgBuildBannerPct">0%</span>
+            <button type="button" class="btn btn-primary btn-xs" id="btnBgBuildOpen">View Build</button>
+          </div>
+        </div>
+
+        <!-- Mandatory Global Build Resource Status Indicator -->
+        <div class="resource-status-bar" id="globalResourceBar">
+          <div class="rs-item"><span class="dot dot-green" id="rsStatusDot"></span> <strong id="rsSystemStatus">READY</strong></div>
+          <div class="rs-item">Cached: <strong id="rsCachedCount">0</strong></div>
+          <div class="rs-item">Cache Size: <strong id="rsCacheSize">0 MB</strong></div>
+          <div class="rs-item">Free Disk: <strong id="rsDiskFree">—</strong></div>
+          <div class="rs-item">Missing: <strong id="rsMissingCount">0</strong></div>
+          <div class="rs-item">Downloads: <strong id="rsDownloadActivity">Idle</strong></div>
+          <div class="rs-item">Hit Rate: <strong id="rsHitRate">0%</strong></div>
+        </div>
+      </header>
+
+      <!-- Scrollable View Container -->
+      <main class="content" id="mainContent">
+        <!-- 1. DASHBOARD -->
+        <section class="view active" id="view-dashboard">
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <div class="kpi-label">Android Projects</div>
+              <div class="kpi-val" id="dashProjectsCount">0</div>
+              <div class="kpi-sub">Isolated project workspaces</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Global Cached Resources</div>
+              <div class="kpi-val" id="dashCacheCount">0</div>
+              <div class="kpi-sub" id="dashCacheSub">Shared across all builds</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Cache Hit Rate</div>
+              <div class="kpi-val" id="dashHitRate">0%</div>
+              <div class="kpi-sub" id="dashHitSub">0 hits · 0 misses</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Built APKs / AABs</div>
+              <div class="kpi-val" id="dashArtifactsCount">0</div>
+              <div class="kpi-sub">Signed & checksum verified</div>
+            </div>
+          </div>
+
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>Quick Actions</h2>
+              </div>
+              <div class="quick-grid">
+                <button class="quick-tile" onclick="UI.switchView('projects'); UI.openCreateProjectModal()">
+                  <strong>+ New Android Project</strong>
+                  <span>Kotlin / Java / Compose</span>
+                </button>
+                <button class="quick-tile" onclick="UI.switchView('visual')">
+                  <strong>Visual App Builder</strong>
+                  <span>Drag & drop 19 Android views</span>
+                </button>
+                <button class="quick-tile" onclick="UI.switchView('build')">
+                  <strong>Build Preparation & APK</strong>
+                  <span>Auto-detect & global cache</span>
+                </button>
+                <button class="quick-tile" onclick="UI.switchView('ai')">
+                  <strong>AI App Generator</strong>
+                  <span>Prompt to Android project</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Recent Builds</h2>
+                <button class="btn btn-ghost btn-xs" onclick="UI.switchView('build')">View All</button>
+              </div>
+              <div id="dashRecentBuilds" class="list-stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. PROJECTS (PROJECTS | UNIFIED SYNCHRONIZED GITHUB WORKSPACE) -->
+        <section class="view" id="view-projects">
+          <div class="projects-subnav" role="tablist">
+            <button type="button" class="settings-tab active" id="projectsTabList" data-projects-tab="list" role="tab" aria-selected="true">📁 Projects</button>
+            <button type="button" class="settings-tab" id="projectsTabGithub" data-projects-tab="github" role="tab" aria-selected="false">
+              <svg class="gh-icon-sm" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+              <span>GitHub</span>
+              <span class="dot dot-red" id="ghTabStatusDot"></span>
+            </button>
+          </div>
+
+          <!-- Tab 1: Projects List -->
+          <div id="projectsPanelList" class="projects-panel active">
+            <div class="toolbar-row">
+              <button class="btn btn-primary" id="btnNewProject">+ Create Project</button>
+              <button class="btn btn-secondary" id="btnImportZip">⬆ Import ZIP</button>
+              <button class="btn btn-secondary" id="btnImportGit">⑂ Import Git</button>
+              <input type="file" id="hiddenZipInput" accept=".zip,application/zip" style="display:none" />
+            </div>
+
+            <div id="projectsGrid" class="project-list mt-12"></div>
+          </div>
+
+          <!-- Tab 2: Unified & Synchronized GitHub Workspace (Integration + Repo Management + Commit & Push + History) -->
+          <div id="projectsPanelGithub" class="projects-panel" style="display:none">
+            <!-- Shared Unified Live Sync Header -->
+            <div class="gh-unified-bar" id="ghUnifiedSyncBar">
+              <div class="gh-unified-top">
+                <div class="gh-brand-head">
+                  <svg class="gh-logo" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+                  <div>
+                    <div class="toolbar-row" style="gap:6px">
+                      <strong>GitHub Workspace</strong>
+                      <span class="pill pill-red" id="ghConnectionPill">Disconnected</span>
+                      <span class="muted mono" id="ghUsernameBadge"></span>
+                    </div>
+                    <div class="muted" id="ghStatusSummary">Connect your GitHub account — repo owner, name, branch, and commits auto-sync across your project.</div>
+                  </div>
+                </div>
+                <div class="toolbar-row">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnGhAutoDetectSync">⚡ Auto-Detect &amp; Sync</button>
+                </div>
+              </div>
+              <div class="gh-unified-meta">
+                <span class="pill pill-blue mono" id="ghActiveRepoPill">Repo: Not detected</span>
+                <span class="pill pill-muted mono" id="ghActiveBranchPill">Branch: main</span>
+                <span class="muted mono" id="ghAutoDetectSourceBadge"></span>
+              </div>
+            </div>
+
+            <!-- Synchronized GitHub Inner Tabs -->
+            <div class="gh-inner-subnav" role="tablist">
+              <button type="button" class="settings-tab gh-subtab active" id="ghTabConfig" data-gh-tab="config" role="tab" aria-selected="true">🔐 GitHub Integration &amp; Credentials</button>
+              <button type="button" class="settings-tab gh-subtab" id="ghTabRepos" data-gh-tab="repos" role="tab" aria-selected="false">📚 Repository Management</button>
+              <button type="button" class="settings-tab gh-subtab" id="ghTabPush" data-gh-tab="push" role="tab" aria-selected="false">
+                <span>🚀 Commit &amp; Push Files</span>
+                <span class="pill pill-blue mono gh-tab-badge" id="ghTabStagedBadge" style="display:none">0</span>
+              </button>
+              <button type="button" class="settings-tab gh-subtab" id="ghTabHistory" data-gh-tab="history" role="tab" aria-selected="false">
+                <span>🕘 Commit History</span>
+                <span class="pill pill-muted mono gh-tab-badge" id="ghTabCommitsBadge" style="display:none">0</span>
+              </button>
+            </div>
+
+            <!-- GitHub Tab 1: GitHub Integration & Credentials -->
+            <div class="card gh-tab-panel active" id="ghSecConfig">
+              <div class="card-head">
+                <div>
+                  <h2>GitHub Integration &amp; Credentials</h2>
+                  <div class="muted">Save your PAT once — username, repository owner &amp; name, and branches auto-detect and sync across all tabs.</div>
+                </div>
+              </div>
+
+              <div id="ghConfigFormBody">
+                <div class="form-grid mt-12">
+                  <div>
+                    <label>Personal Access Token (PAT) <span class="muted mono" id="ghTokenMaskedBadge"></span></label>
+                    <input id="ghToken" type="password" class="input" placeholder="ghp_... or github_pat_... (stored AES-256 encrypted)" autocomplete="new-password" />
+                    <div class="muted gh-hint">Minimum permissions: Fine-grained <strong>Contents (Read &amp; Write)</strong> + <strong>Metadata (Read)</strong>, or classic <code>repo</code>.</div>
+                  </div>
+                  <div>
+                    <label>GitHub Username <span class="muted">(Auto-detected)</span></label>
+                    <input id="ghUsername" class="input" placeholder="Auto-detected from PAT" autocomplete="off" />
+                  </div>
+                  <div>
+                    <label>Repository Owner / Org <span class="muted">(Auto-detected)</span></label>
+                    <input id="ghRepoOwner" class="input" placeholder="Auto-detected from .git or GitHub" autocomplete="off" />
+                  </div>
+                  <div>
+                    <label>Repository Name <span class="muted">(Auto-detected)</span></label>
+                    <input id="ghRepoName" class="input" placeholder="Auto-detected (or type owner/repo)" autocomplete="off" />
+                  </div>
+                  <div>
+                    <label>Repository URL <span class="muted">(Paste HTTPS or SSH)</span></label>
+                    <input id="ghRepoUrl" class="input" placeholder="https://github.com/owner/repo or git@github.com:owner/repo.git" autocomplete="off" />
+                  </div>
+                  <div>
+                    <label>Branch (main, master, or custom)</label>
+                    <div class="gh-branch-row">
+                      <select id="ghBranchPreset" class="select-input gh-branch-select" aria-label="Branch Selection">
+                        <option value="main">main</option>
+                        <option value="master">master</option>
+                        <option value="__custom__">Custom...</option>
+                      </select>
+                      <input id="ghBranch" class="input" value="main" placeholder="Branch name" autocomplete="off" />
+                    </div>
+                  </div>
+                  <div>
+                    <label>Default Commit Message</label>
+                    <input id="ghDefaultMsg" class="input" value="Update project files from Hybrid APK Studio" />
+                  </div>
+                  <div>
+                    <label>Commit Author Name</label>
+                    <input id="ghAuthorName" class="input" placeholder="Auto-detected from GitHub account" />
+                  </div>
+                  <div>
+                    <label>Commit Author Email</label>
+                    <input id="ghAuthorEmail" type="email" class="input" placeholder="Auto-detected (or custom email)" />
+                  </div>
+                </div>
+
+                <div class="toolbar-row mt-12">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnGhSaveConfig">💾 Save &amp; Sync</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnGhTestConnection">🔌 Test Connection</button>
+                  <button type="button" class="btn btn-danger btn-sm" id="btnGhDisconnect">⏏ Disconnect GitHub</button>
+                </div>
+
+                <!-- Detailed Connection Test Results -->
+                <div id="ghTestResultBox" class="gh-test-result mt-12" style="display:none"></div>
+              </div>
+            </div>
+
+            <!-- GitHub Tab 2: Synchronized Repository Management -->
+            <div class="card gh-tab-panel" id="ghSecRepos" style="display:none">
+              <div class="card-head">
+                <div>
+                  <h2>Repository Management</h2>
+                  <div class="muted">Selecting a repository or branch immediately syncs credentials, commit target, and history.</div>
+                </div>
+                <div class="toolbar-row">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnGhLoadRepos">📚 Reload Repos</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnGhRefreshRepoInfo">↻ Refresh Info</button>
+                </div>
+              </div>
+
+              <div class="toolbar-row mt-8">
+                <input id="ghRepoSearch" class="input compact" placeholder="Filter repositories..." />
+                <select id="ghRepoSelect" class="select-input gh-repo-dropdown">
+                  <option value="">— Select an existing GitHub repository —</option>
+                </select>
+                <select id="ghBranchSwitchSelect" class="select-input compact" title="Switch active branch">
+                  <option value="main">Branch: main</option>
+                </select>
+              </div>
+
+              <div id="ghRepoSummaryBox" class="gh-repo-summary mt-12" style="display:none"></div>
+            </div>
+
+            <!-- GitHub Tab 3: Synchronized Commit & Push Files -->
+            <div class="card gh-tab-panel" id="ghSecPush" style="display:none">
+              <div class="card-head">
+                <div>
+                  <h2>Commit &amp; Push Files</h2>
+                  <div class="muted" id="ghPushProjectSubtitle">Synced to active project and target repository.</div>
+                </div>
+                <div class="toolbar-row">
+                  <span class="pill pill-blue mono" id="ghStagedSummaryPill">0 files · 0 B</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnGhReloadFiles">↻ Reload Files</button>
+                </div>
+              </div>
+
+              <div class="toolbar-row mt-8">
+                <select id="ghProjectSelect" class="select-input compact" aria-label="Project to push"></select>
+                <input id="ghFileFilter" class="input compact" placeholder="Filter files or folders..." />
+                <button type="button" class="btn btn-secondary btn-xs" id="btnGhStageAll">☑ Stage All Files</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnGhClearStaged">☐ Clear Staged</button>
+              </div>
+
+              <div class="muted gh-hint mt-8">No file count limit. GitHub size limits apply: max <strong>100 MiB</strong> per file (warning &gt; 50 MiB), max <strong>2 GiB</strong> per push.</div>
+
+              <div id="ghFilePickerList" class="gh-file-picker mt-8">
+                <div class="muted">Select a project to stage files for GitHub.</div>
+              </div>
+
+              <!-- Staged Files Preview -->
+              <div class="gh-staged-section mt-12">
+                <div class="card-head" style="margin-bottom:6px">
+                  <h3>Files Waiting to Be Committed</h3>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnGhToggleStagedPreview">Show Preview</button>
+                </div>
+                <div id="ghStagedPreviewList" class="gh-staged-preview" style="display:none"></div>
+              </div>
+
+              <!-- Commit Message & Synced Target Branch -->
+              <div class="form-grid mt-12">
+                <div>
+                  <label>Commit Message</label>
+                  <input id="ghCommitMessage" class="input" placeholder="Describe your changes..." />
+                </div>
+                <div>
+                  <label>Target Branch <span class="muted">(Synced)</span></label>
+                  <input id="ghPushBranch" class="input" value="main" placeholder="main" />
+                </div>
+              </div>
+
+              <div class="toolbar-row mt-12">
+                <button type="button" class="btn btn-primary btn-sm" id="btnGhCommitPush">🚀 Commit &amp; Push to GitHub</button>
+                <label class="gh-inline-check">
+                  <input type="checkbox" id="ghCreateBranchCheck" />
+                  <span>Create branch if missing</span>
+                </label>
+              </div>
+
+              <!-- Upload & Commit Progress -->
+              <div id="ghPushProgressBox" class="gh-push-progress mt-12" style="display:none">
+                <div class="progress-track build-progress-slim">
+                  <div class="progress-fill" id="ghPushProgressBar" style="width:0%"></div>
+                </div>
+                <div class="build-status-line mt-8">
+                  <strong id="ghPushProgressPhase">Uploading...</strong>
+                  <span class="muted mono" id="ghPushProgressDetail"></span>
+                </div>
+              </div>
+
+              <!-- Commit Result Banner -->
+              <div id="ghCommitResultBox" class="mt-12" style="display:none"></div>
+            </div>
+
+            <!-- GitHub Tab 4: Live Commit History -->
+            <div class="card gh-tab-panel" id="ghSecHistory" style="display:none">
+              <div class="card-head">
+                <div>
+                  <h2>Commit History</h2>
+                  <div class="muted mono" id="ghHistoryBranchLabel">Auto-synced with active repository &amp; branch</div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnGhRefreshCommits">↻ Refresh Commits</button>
+              </div>
+              <div id="ghCommitHistoryList" class="list-stack">
+                <div class="muted">No commits loaded yet.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. VISUAL BUILDER -->
+        <section class="view" id="view-visual">
+          <div class="toolbar-row">
+            <select id="vbScreenSelect" class="select-input compact"></select>
+            <button class="btn btn-secondary btn-sm" id="btnVbAddScreen">+ Screen</button>
+            <button class="btn btn-ghost btn-sm" id="btnVbUndo">↶ Undo</button>
+            <button class="btn btn-ghost btn-sm" id="btnVbRedo">↷ Redo</button>
+            <button class="btn btn-primary btn-sm" id="btnVbSyncCode">⚡ Generate XML & Sync Code</button>
+          </div>
+
+          <div class="vb-layout">
+            <!-- Component Palette (All 19 Components) -->
+            <div class="card vb-palette">
+              <h3>Components (19)</h3>
+              <div id="vbPaletteList" class="palette-grid"></div>
+            </div>
+
+            <!-- Android Phone Preview -->
+            <div class="card vb-stage">
+              <div class="card-head">
+                <h3>Android Phone Preview</h3>
+                <span class="pill pill-muted" id="vbLayoutFileLabel">activity_main.xml</span>
+              </div>
+              <div class="phone-frame">
+                <div class="phone-notch"></div>
+                <div class="phone-screen" id="vbPhoneCanvas"></div>
+              </div>
+            </div>
+
+            <!-- Hierarchy & Properties -->
+            <div class="card vb-inspector">
+              <h3>Component Hierarchy</h3>
+              <div id="vbHierarchy" class="hierarchy-list"></div>
+              <hr class="sep" />
+              <h3>Layout Properties</h3>
+              <div id="vbPropsForm" class="props-form">
+                <p class="muted">Select a component in the phone preview to edit properties.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 4. CODE EDITOR (FULL-BLEED FLOWING CANVAS + 2D SCROLL + PINCH ZOOM) -->
+        <section class="view" id="view-editor">
+          <div class="ide-chrome">
+            <div class="ide-editor-head">
+              <div class="ide-file-meta">
+                <span id="ideActiveFile" class="mono ide-active-path">Select a file...</span>
+                <span class="pill pill-blue" id="ideLangBadge">TEXT</span>
+                <span class="pill pill-muted" id="ideSaveStatus">Autosave Ready</span>
+              </div>
+              <div class="ide-head-actions">
+                <div class="ide-zoom-group" title="Pinch anywhere on code to zoom smoothly">
+                  <button type="button" class="btn btn-ghost btn-xs ide-zoom-btn" id="btnIdeZoomOut" aria-label="Zoom out">−</button>
+                  <button type="button" class="btn btn-ghost btn-xs ide-zoom-readout mono" id="btnIdeZoomReset" title="Tap to reset zoom">100%</button>
+                  <button type="button" class="btn btn-ghost btn-xs ide-zoom-btn" id="btnIdeZoomIn" aria-label="Zoom in">+</button>
+                </div>
+                <button type="button" class="btn btn-primary btn-xs" id="btnIdeSave">💾 Save</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnIdeToggleSearch" aria-expanded="false">🔍</button>
+                <button type="button" class="btn btn-secondary btn-xs ide-drawer-trigger" id="btnIdeFilesDrawer" aria-expanded="false" aria-controls="ideFilesDrawer">
+                  <span>📁 Files</span>
+                  <span class="pill pill-blue ide-files-count" id="ideFilesCountBadge">0</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="toolbar-row ide-search-bar" id="ideSearchBar" style="display:none">
+              <button type="button" class="btn btn-secondary btn-xs" id="btnIdeNewFile">+ File</button>
+              <input id="ideSearchQuery" class="input compact" placeholder="Search in project..." />
+              <input id="ideReplaceText" class="input compact" placeholder="Replace with..." />
+              <button type="button" class="btn btn-ghost btn-xs" id="btnIdeSearch">Find</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnIdeReplace">Replace All</button>
+            </div>
+            <div id="ideSearchResults" class="search-results"></div>
+          </div>
+
+          <div class="ide-workspace" id="ideWorkspace">
+            <!-- Containerless Edge-to-Edge 2D Scrollable & Pinch-Zoomable Code Canvas -->
+            <div class="ide-code-viewport" id="ideCodeViewport">
+              <div class="ide-code-canvas" id="ideCodeCanvas">
+                <pre id="ideLineNumbers" class="line-numbers" aria-hidden="true">1</pre>
+                <textarea id="ideTextarea" class="code-textarea" wrap="off" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" placeholder="Open any Kotlin, Java, XML, Gradle, or AndroidManifest file..."></textarea>
+              </div>
+            </div>
+
+            <!-- Separate Right-Side Project Files Drawer (Folder Structure) -->
+            <div class="ide-drawer-backdrop" id="ideDrawerBackdrop"></div>
+            <aside class="ide-files-drawer" id="ideFilesDrawer" aria-hidden="true">
+              <div class="ide-drawer-header">
+                <div class="ide-drawer-title-wrap">
+                  <h3>📁 Project Files</h3>
+                  <div class="muted mono ide-drawer-sub" id="ideDrawerProjectLabel">No project selected</div>
+                </div>
+                <div class="ide-drawer-header-actions">
+                  <button type="button" class="icon-btn ide-icon-sm" id="btnIdeDrawerNewFile" title="New file">+</button>
+                  <button type="button" class="icon-btn ide-icon-sm" id="btnIdeRefreshFiles" title="Refresh files">↻</button>
+                  <button type="button" class="icon-btn ide-icon-sm" id="btnCloseIdeDrawer" title="Close drawer">✕</button>
+                </div>
+              </div>
+              <div class="ide-drawer-controls">
+                <input id="ideTreeFilter" class="input" placeholder="Filter files or folders..." />
+                <div class="ide-drawer-tree-btns">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnIdeExpandAll">Expand All</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnIdeCollapseAll">Collapse All</button>
+                </div>
+              </div>
+              <div id="ideFileTree" class="file-tree ide-folder-tree"></div>
+            </aside>
+          </div>
+        </section>
+
+        <!-- 5. BUILD CENTER (COMPACT, MINIMALIST & CONTAINERLESS) -->
+        <section class="view" id="view-build">
+          <!-- Compact Controls & Live Pipeline Strip -->
+          <div class="build-section build-top-section">
+            <div class="build-meta-row">
+              <span class="muted mono build-project-name" id="buildProjectLabel">No project selected</span>
+              <span class="pill pill-muted" id="buildStatePill">IDLE</span>
+            </div>
+
+            <div class="build-controls-row">
+              <select id="buildTypeSelect" class="select-input build-select" aria-label="Build Type">
+                <option value="debug">Debug</option>
+                <option value="release">Release</option>
+              </select>
+              <select id="buildFormatSelect" class="select-input build-select" aria-label="Output Format">
+                <option value="apk">APK</option>
+                <option value="aab">AAB</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="btnStartBuild">▶ Build</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnAnalyzeReqs" title="Re-check build requirements">↻ Check</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btnCancelBuild" style="display:none">■ Stop</button>
+            </div>
+
+            <div class="build-status-strip">
+              <div class="progress-track build-progress-slim" id="buildProgressTrack">
+                <div class="progress-fill" id="buildProgressBar" style="width:0%"></div>
+              </div>
+              <div class="build-status-line">
+                <strong id="buildStateLabel">Ready</strong>
+                <span class="muted" id="buildStateDetail"></span>
+              </div>
+            </div>
+
+            <!-- Only shown if Android battery optimization restricts background builds -->
+            <div class="bg-build-strip" id="buildBgStrip" style="display:none">
+              <span class="muted" id="buildBgStripText"></span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnBuildAllowBg">🔋 Allow Background</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Preparation (Collapsed by Default) -->
+          <div class="build-section prep-card collapsed" id="buildPrepCard">
+            <div class="build-accordion-head" id="buildPrepHeader" role="button" tabindex="0" aria-expanded="false">
+              <div class="build-accordion-left">
+                <span class="build-chevron" id="buildPrepChevron">▸</span>
+                <span class="build-section-title">Preparation</span>
+                <span class="muted mono build-inline-meta" id="prepSummaryCounts">0 items</span>
+              </div>
+              <span class="pill pill-muted" id="prepReadinessBadge">Waiting</span>
+            </div>
+            <div id="buildPrepBody" class="prep-body">
+              <div id="prepCompatIssues" class="compat-stack"></div>
+              <div id="prepItemsList" class="prep-list"></div>
+            </div>
+          </div>
+
+          <!-- End-to-End Real-Time Logs & Direct "What Went Wrong" Copy -->
+          <div class="build-section console-card-full" id="buildLogsCard">
+            <div class="build-logs-head">
+              <div class="build-accordion-left">
+                <span class="build-section-title">Logs</span>
+                <span class="muted mono build-inline-meta" id="buildLogLineCount">0 lines</span>
+              </div>
+              <div class="build-log-actions">
+                <button type="button" class="btn btn-ghost btn-xs" id="btnCopyFullLog" title="Copy complete end-to-end build log">Copy</button>
+                <button type="button" class="btn btn-ghost btn-xs active-toggle" id="btnToggleLogWrap" title="Toggle line wrapping">Wrap</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnToggleLogExpand" title="Expand or compact log height">Expand</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnDiagnoseBuildLog" title="Send log to AI Diagnostics">AI</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnClearBuildLog" title="Clear log view">Clear</button>
+              </div>
+            </div>
+
+            <!-- Full "What Went Wrong" Failure Block with Direct Copy -->
+            <div id="whatWentWrongBox" class="www-box" style="display:none">
+              <div class="www-head">
+                <div class="www-title-line">
+                  <strong>⚠ What Went Wrong</strong>
+                  <span class="muted mono" id="wwwSubtitle"></span>
+                </div>
+                <button type="button" class="btn btn-danger btn-xs" id="btnCopyWhatWentWrong">📋 Copy Error</button>
+              </div>
+              <pre id="whatWentWrongPre" class="www-pre"></pre>
+            </div>
+
+            <pre id="buildLogsPre" class="console-pre console-end-to-end wrap-on">No build logs yet.</pre>
+          </div>
+
+          <!-- Collapsible History (Collapsed by Default — Shows Most Recent 1) -->
+          <div class="build-section prep-card history-card collapsed" id="buildHistoryCard">
+            <div class="build-accordion-head" id="buildHistoryHeader" role="button" tabindex="0" aria-expanded="false">
+              <div class="build-accordion-left">
+                <span class="build-chevron" id="buildHistoryChevron">▸</span>
+                <span class="build-section-title">History</span>
+              </div>
+              <span class="muted mono build-inline-meta" id="buildHistoryCount">0</span>
+            </div>
+            <div id="buildHistoryBody" class="history-body">
+              <div id="buildHistoryList" class="list-stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. RESOURCE MANAGER -->
+        <section class="view" id="view-resources">
+          <div class="kpi-grid">
+            <div class="card kpi-card">
+              <div class="kpi-label">Total Cached Resources</div>
+              <div class="kpi-val" id="rmTotalCount">0</div>
+              <div class="kpi-sub" id="rmVerifiedSub">0 verified · 0 pinned</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Global Cache Storage</div>
+              <div class="kpi-val" id="rmStorageUsed">0 MB</div>
+              <div class="kpi-sub" id="rmStorageLimit">Limit: 8.0 GB</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Cache Hit / Miss Rate</div>
+              <div class="kpi-val" id="rmHitRate">0%</div>
+              <div class="kpi-sub" id="rmMissRate">Miss rate: 0%</div>
+            </div>
+            <div class="card kpi-card">
+              <div class="kpi-label">Downloads & Failures</div>
+              <div class="kpi-val" id="rmActiveDl">0</div>
+              <div class="kpi-sub" id="rmFailedDl">0 failed · 0 reusable types</div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="toolbar-row">
+              <input id="rmSearchInput" class="input compact" placeholder="Filter by name, type, version..." />
+              <button class="btn btn-secondary btn-sm" id="btnRmRefresh">↻ Refresh</button>
+              <button class="btn btn-secondary btn-sm" id="btnRmCleanupPlan">🧹 Cleanup Recommendation</button>
+              <button class="btn btn-danger btn-sm" id="btnRmRunCleanup">Run LRU Cleanup</button>
+            </div>
+            <div id="rmCleanupBanner" class="banner mt-8" style="display:none"></div>
+            <div class="table-wrap mt-12">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Resource</th>
+                    <th>Version</th>
+                    <th>Size</th>
+                    <th>Status / Checksum</th>
+                    <th>Used</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="rmResourcesBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-head"><h2>Download Jobs & Verification Logs</h2></div>
+            <div id="rmDownloadsList" class="list-stack"></div>
+          </div>
+        </section>
+
+        <!-- 7. KEYSTORES AND SIGNING -->
+        <section class="view" id="view-exports">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><h2>Generate Release Keystore</h2></div>
+              <p class="muted">Stored privately per owner &amp; project outside the global cache. Passwords are never logged.</p>
+              <div class="form-grid mt-8">
+                <div><label>Key Alias</label><input id="ksAlias" class="input" value="release" /></div>
+                <div><label>Validity (Years)</label><input id="ksYears" type="number" class="input" value="25" /></div>
+                <div><label>Store Password</label><input id="ksStorePass" type="password" class="input" placeholder="Min 6 chars" /></div>
+                <div><label>Key Password</label><input id="ksKeyPass" type="password" class="input" placeholder="Min 6 chars" /></div>
+                <div><label>Common Name (CN)</label><input id="ksCn" class="input" value="Android Developer" /></div>
+                <div><label>Organization (O)</label><input id="ksOrg" class="input" value="Hybrid APK Studio" /></div>
+              </div>
+              <button class="btn btn-primary mt-12" id="btnGenerateKeystore">🔐 Generate Isolated Keystore</button>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h2>Upload Existing Keystore &amp; Certificates</h2></div>
+              <div class="form-grid mt-8">
+                <div><label>Keystore File (.p12 / .jks)</label><input id="ksUploadFile" type="file" class="input" /></div>
+                <div><label>Key Alias</label><input id="ksUploadAlias" class="input" value="release" /></div>
+                <div><label>Store Password</label><input id="ksUploadStorePass" type="password" class="input" /></div>
+                <div><label>Key Password</label><input id="ksUploadKeyPass" type="password" class="input" /></div>
+              </div>
+              <button class="btn btn-secondary mt-12" id="btnUploadKeystore">⬆ Upload &amp; Verify Keystore</button>
+              <hr class="sep" />
+              <div class="card-head">
+                <h3>Project Signing Configurations</h3>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnRefreshSigning">↻ Refresh</button>
+              </div>
+              <div id="signingConfigsList" class="list-stack"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 8. TEMPLATES -->
+        <section class="view" id="view-templates">
+          <div class="card">
+            <div class="card-head"><h2>Android Starter Templates</h2></div>
+            <div id="templatesGrid" class="cards-grid mt-12"></div>
+          </div>
+        </section>
+
+        <!-- 9. AI ASSISTANT -->
+        <section class="view" id="view-ai">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><h2>AI Natural-Language App Generator</h2></div>
+              <p class="muted">Describe your Android app. Generates real screens, XML layouts, Kotlin/Java source, and automatically runs requirement detection against the global cache.</p>
+              <textarea id="aiPromptInput" class="textarea mt-8" rows="5" placeholder="e.g. Build a shopping app with search bar, category tabs, featured deal card, product list, and checkout button in Kotlin"></textarea>
+              <div class="toolbar-row mt-8">
+                <select id="aiLangSelect" class="select-input compact">
+                  <option value="kotlin">Kotlin</option>
+                  <option value="java">Java</option>
+                </select>
+                <button class="btn btn-primary" id="btnAiGenerate">✨ Generate App & Detect Requirements</button>
+              </div>
+              <div id="aiGenOutput" class="mt-12"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h2>AI Build Error Diagnostics</h2></div>
+              <p class="muted">Paste Gradle, Kotlin, Java, or AAPT2 XML build errors (or click AI Diagnose in Build Center) for structured fixes.</p>
+              <textarea id="aiLogInput" class="textarea mt-8" rows="5" placeholder="Paste build error output here..."></textarea>
+              <button class="btn btn-secondary mt-8" id="btnAiDiagnose">🩺 Analyze Build Errors</button>
+              <div id="aiDiagOutput" class="list-stack mt-12"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 10. SETTINGS -->
+        <section class="view" id="view-settings">
+          <div class="card">
+            <div class="card-head">
+              <h2>Platform & Global Cache Settings</h2>
+              <button class="btn btn-primary btn-sm" id="btnSaveSettings">Save Settings</button>
+            </div>
+            <div class="form-grid mt-12">
+              <div>
+                <label>Theme</label>
+                <select id="setTheme" class="select-input">
+                  <option value="dark">Silver Grey Dark (Neon)</option>
+                  <option value="light">Silver Grey Light (Neon)</option>
+                </select>
+              </div>
+              <div>
+                <label>Max Global Cache Storage (MB)</label>
+                <input id="setMaxCacheMb" type="number" class="input" value="8192" />
+              </div>
+              <div>
+                <label>Build Timeout (Seconds)</label>
+                <input id="setBuildTimeout" type="number" class="input" value="1800" />
+              </div>
+              <div>
+                <label>Offline Mode When All Resources Cached</label>
+                <select id="setPreferOffline" class="select-input">
+                  <option value="true">Enabled (--offline when 100% cached)</option>
+                  <option value="false">Disabled (always check remote repos)</option>
+                </select>
+              </div>
+              <div>
+                <label>Optional Gemini API Model</label>
+                <input id="setGeminiModel" class="input" value="gemini-2.5-flash" />
+              </div>
+              <div>
+                <label>Optional Gemini API Key (Leave blank to keep)</label>
+                <input id="setGeminiKey" type="password" class="input" placeholder="AIza..." />
+              </div>
+            </div>
+
+            <hr class="sep" />
+            <div class="theme-customizer" id="themeCustomizerSection">
+              <div class="card-head">
+                <div>
+                  <h3>Theme Color Sliders</h3>
+                  <div class="muted">Live-tune Background (synced with Termux Shell), Lines, and Borders</div>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnResetThemeColors">↺ Reset Default</button>
+              </div>
+
+              <div class="preset-chip-row mt-8">
+                <button type="button" class="btn btn-ghost btn-xs" data-theme-preset="silver_cyan">Silver Cyan</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-theme-preset="silver_light">Silver Light</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-theme-preset="silver_violet">Silver Violet</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-theme-preset="silver_emerald">Silver Emerald</button>
+              </div>
+
+              <div class="theme-sliders-grid mt-12">
+                <!-- Background Color Sliders -->
+                <div class="color-slider-group">
+                  <div class="color-slider-head">
+                    <strong>Background (Studio + Shell)</strong>
+                    <span class="color-swatch-badge">
+                      <span class="color-swatch-dot" id="swatchBg"></span>
+                      <span class="mono" id="hexBgVal">#323740</span>
+                    </span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Hue</span>
+                    <input type="range" id="slBgH" class="range-slider hue-slider" min="0" max="360" value="218" />
+                    <span class="mono slider-num" id="numBgH">218°</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Sat</span>
+                    <input type="range" id="slBgS" class="range-slider" min="0" max="100" value="12" />
+                    <span class="mono slider-num" id="numBgS">12%</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Light</span>
+                    <input type="range" id="slBgL" class="range-slider" min="6" max="90" value="22" />
+                    <span class="mono slider-num" id="numBgL">22%</span>
+                  </div>
+                </div>
+
+                <!-- Lines Color Sliders -->
+                <div class="color-slider-group">
+                  <div class="color-slider-head">
+                    <strong>Lines &amp; Dividers</strong>
+                    <span class="color-swatch-badge">
+                      <span class="color-swatch-dot" id="swatchLine"></span>
+                      <span class="mono" id="hexLineVal">#00F0FF</span>
+                    </span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Hue</span>
+                    <input type="range" id="slLineH" class="range-slider hue-slider" min="0" max="360" value="184" />
+                    <span class="mono slider-num" id="numLineH">184°</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Sat</span>
+                    <input type="range" id="slLineS" class="range-slider" min="0" max="100" value="100" />
+                    <span class="mono slider-num" id="numLineS">100%</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Light</span>
+                    <input type="range" id="slLineL" class="range-slider" min="20" max="85" value="50" />
+                    <span class="mono slider-num" id="numLineL">50%</span>
+                  </div>
+                </div>
+
+                <!-- Borders Color Sliders -->
+                <div class="color-slider-group">
+                  <div class="color-slider-head">
+                    <strong>Borders &amp; Frames</strong>
+                    <span class="color-swatch-badge">
+                      <span class="color-swatch-dot" id="swatchBorder"></span>
+                      <span class="mono" id="hexBorderVal">#00F0FF</span>
+                    </span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Hue</span>
+                    <input type="range" id="slBorderH" class="range-slider hue-slider" min="0" max="360" value="184" />
+                    <span class="mono slider-num" id="numBorderH">184°</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Sat</span>
+                    <input type="range" id="slBorderS" class="range-slider" min="0" max="100" value="100" />
+                    <span class="mono slider-num" id="numBorderS">100%</span>
+                  </div>
+                  <div class="slider-row">
+                    <span>Light</span>
+                    <input type="range" id="slBorderL" class="range-slider" min="20" max="85" value="50" />
+                    <span class="mono slider-num" id="numBorderL">50%</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="slider-row glow-slider-row mt-12">
+                <span><strong>Neon Glow</strong></span>
+                <input type="range" id="slGlowIntensity" class="range-slider" min="0" max="100" value="65" />
+                <span class="mono slider-num" id="numGlowIntensity">65%</span>
+              </div>
+            </div>
+            <hr class="sep" />
+            <div class="list-row" id="setBgBuildCard">
+              <div>
+                <strong>⚡ Background Builds &amp; Battery Protection</strong>
+                <div class="muted" id="setBgBuildStatus">Foreground worker + CPU/Wi-Fi WakeLock keep builds running when you switch apps or close the studio.</div>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSetAllowBg">🔋 Allow Unrestricted</button>
+            </div>
+            <hr class="sep" />
+            <div class="muted mono" id="setEnvInfo"></div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Mobile Bottom Navigation -->
+      <nav class="bottom-nav mobile-only" id="mobileNav">
+        <button class="bnav-btn active" data-view="dashboard"><span>📊</span>Home</button>
+        <button class="bnav-btn" data-view="projects"><span>📁</span>Projects</button>
+        <button class="bnav-btn" data-view="visual"><span>🎨</span>Visual</button>
+        <button class="bnav-btn" data-view="editor"><span>💻</span>Code</button>
+        <button class="bnav-btn" data-view="build"><span>⚙️</span>Build</button>
+        <button class="bnav-btn" data-view="resources"><span>📦</span>Cache</button>
+      </nav>
+    </div>
+  </div>
+
+  <!-- Create Project Modal -->
+  <div class="modal-backdrop" id="createProjectModal" style="display:none">
+    <div class="modal-card">
+      <div class="card-head">
+        <h2>Create Android Project</h2>
+        <button class="icon-btn" onclick="UI.closeModal('createProjectModal')">✕</button>
+      </div>
+      <div class="form-grid mt-12">
+        <div><label>App Name</label><input id="npName" class="input" placeholder="My Shopping App" /></div>
+        <div><label>Package Identifier</label><input id="npPkg" class="input" placeholder="com.example.myshoppingapp" /></div>
+        <div><label>Language</label><select id="npLang" class="select-input"><option value="kotlin">Kotlin</option><option value="java">Java</option></select></div>
+        <div><label>UI Framework</label><select id="npUi" class="select-input"><option value="xml">Android XML + Visual Builder</option><option value="compose">Jetpack Compose</option></select></div>
+        <div><label>Compile SDK</label><input id="npSdk" type="number" class="input" value="35" /></div>
+        <div><label>Java Version</label><select id="npJava" class="select-input"><option value="17">JDK 17</option><option value="21">JDK 21</option></select></div>
+      </div>
+      <div class="toolbar-row mt-16" style="justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="UI.closeModal('createProjectModal')">Cancel</button>
+        <button class="btn btn-primary" id="btnConfirmCreateProject">Create Project</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

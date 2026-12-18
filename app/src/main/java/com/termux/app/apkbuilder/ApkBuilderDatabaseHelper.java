@@ -1,0 +1,747 @@
+package com.termux.app.apkbuilder;
+
+import android.content.ContentValues;
+import android.content.Context;
+import android.database.Cursor;
+import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteOpenHelper;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Persistent SQLite database implementing all 8 Hybrid Android APK Builder entities:
+ * PROJECT, BUILD_JOB, BUILD_REQUIREMENT, GLOBAL_CACHE_RESOURCE, CACHE_USAGE,
+ * DOWNLOAD_JOB, BUILD_ARTIFACT, and SIGNING_CONFIG.
+ */
+public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
+
+    public static final String DB_NAME = "hybrid_apk_builder_v1.db";
+    private static final int DB_VERSION = 2;
+    public static final String DEFAULT_OWNER_ID = "local_developer";
+
+    private static volatile ApkBuilderDatabaseHelper sInstance;
+
+    public static ApkBuilderDatabaseHelper getInstance(@NonNull Context context) {
+        if (sInstance == null) {
+            synchronized (ApkBuilderDatabaseHelper.class) {
+                if (sInstance == null) {
+                    sInstance = new ApkBuilderDatabaseHelper(context.getApplicationContext(), DB_NAME);
+                }
+            }
+        }
+        return sInstance;
+    }
+
+    public ApkBuilderDatabaseHelper(@NonNull Context context, @Nullable String dbName) {
+        super(context, dbName, null, DB_VERSION);
+    }
+
+    @Override
+    public void onConfigure(SQLiteDatabase db) {
+        super.onConfigure(db);
+        db.setForeignKeyConstraintsEnabled(true);
+    }
+
+    @Override
+    public void onCreate(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS PROJECT (" +
+            "id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL, " +
+            "package_name TEXT NOT NULL, framework TEXT NOT NULL, language TEXT NOT NULL, " +
+            "source_location TEXT NOT NULL, configuration TEXT NOT NULL, " +
+            "created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS BUILD_JOB (" +
+            "id TEXT PRIMARY KEY, project_id TEXT NOT NULL, owner_id TEXT NOT NULL, " +
+            "status TEXT NOT NULL, build_type TEXT NOT NULL, output_format TEXT NOT NULL, " +
+            "requirements_manifest_id TEXT, manifest_json TEXT, " +
+            "resource_preparation_status TEXT NOT NULL, " +
+            "cache_hit_count INTEGER NOT NULL DEFAULT 0, " +
+            "cache_miss_count INTEGER NOT NULL DEFAULT 0, " +
+            "offline_mode INTEGER NOT NULL DEFAULT 0, " +
+            "started_at INTEGER NOT NULL, completed_at INTEGER DEFAULT 0, " +
+            "error_summary TEXT, log_path TEXT)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS BUILD_REQUIREMENT (" +
+            "id TEXT PRIMARY KEY, build_job_id TEXT NOT NULL, resource_type TEXT NOT NULL, " +
+            "resource_name TEXT NOT NULL, required_version TEXT NOT NULL, compatibility TEXT NOT NULL, " +
+            "resource_status TEXT NOT NULL, cache_resource_id TEXT, details TEXT)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS GLOBAL_CACHE_RESOURCE (" +
+            "id TEXT PRIMARY KEY, resource_type TEXT NOT NULL, resource_name TEXT NOT NULL, " +
+            "version TEXT NOT NULL, platform TEXT NOT NULL, architecture TEXT NOT NULL, " +
+            "distribution_id TEXT NOT NULL, checksum TEXT NOT NULL, source_repository TEXT NOT NULL, " +
+            "storage_location TEXT NOT NULL, size_bytes INTEGER NOT NULL DEFAULT 0, " +
+            "verification_status TEXT NOT NULL, installation_status TEXT NOT NULL, " +
+            "compatibility_metadata TEXT, pinned INTEGER NOT NULL DEFAULT 0, " +
+            "usage_count INTEGER NOT NULL DEFAULT 0, last_used_at INTEGER NOT NULL, " +
+            "created_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS CACHE_USAGE (" +
+            "id TEXT PRIMARY KEY, cache_resource_id TEXT NOT NULL, build_job_id TEXT NOT NULL, " +
+            "project_id TEXT NOT NULL, usage_timestamp INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS DOWNLOAD_JOB (" +
+            "id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, resource_name TEXT NOT NULL, " +
+            "resource_type TEXT NOT NULL, version TEXT NOT NULL, status TEXT NOT NULL, " +
+            "source TEXT NOT NULL, bytes_downloaded INTEGER NOT NULL DEFAULT 0, " +
+            "total_bytes INTEGER NOT NULL DEFAULT 0, checksum_status TEXT NOT NULL, " +
+            "retry_count INTEGER NOT NULL DEFAULT 0, error_message TEXT, " +
+            "started_at INTEGER NOT NULL, completed_at INTEGER DEFAULT 0)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS BUILD_ARTIFACT (" +
+            "id TEXT PRIMARY KEY, build_job_id TEXT NOT NULL, project_id TEXT NOT NULL, " +
+            "owner_id TEXT NOT NULL, artifact_type TEXT NOT NULL, storage_location TEXT NOT NULL, " +
+            "file_size INTEGER NOT NULL DEFAULT 0, sha256 TEXT NOT NULL, " +
+            "verification_status TEXT NOT NULL, metadata_json TEXT, created_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS SIGNING_CONFIG (" +
+            "id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, project_id TEXT NOT NULL, " +
+            "secure_keystore_reference TEXT NOT NULL, key_alias TEXT NOT NULL, " +
+            "subject_dn TEXT, sha256_fingerprint TEXT, created_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS GITHUB_CONFIG (" +
+            "owner_id TEXT PRIMARY KEY, " +
+            "connected INTEGER NOT NULL DEFAULT 0, " +
+            "github_username TEXT NOT NULL DEFAULT '', " +
+            "token_encrypted TEXT NOT NULL DEFAULT '', " +
+            "token_iv TEXT NOT NULL DEFAULT '', " +
+            "token_masked TEXT NOT NULL DEFAULT '', " +
+            "repo_owner TEXT NOT NULL DEFAULT '', " +
+            "repo_name TEXT NOT NULL DEFAULT '', " +
+            "repo_url TEXT NOT NULL DEFAULT '', " +
+            "branch TEXT NOT NULL DEFAULT 'main', " +
+            "default_commit_message TEXT NOT NULL DEFAULT 'Update project files from Hybrid APK Studio', " +
+            "author_name TEXT NOT NULL DEFAULT '', " +
+            "author_email TEXT NOT NULL DEFAULT '', " +
+            "last_tested_at INTEGER NOT NULL DEFAULT 0, " +
+            "last_test_status TEXT NOT NULL DEFAULT '', " +
+            "updated_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_cache_lookup ON GLOBAL_CACHE_RESOURCE(resource_type, version, platform, architecture)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_build_project ON BUILD_JOB(project_id, started_at DESC)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_req_job ON BUILD_REQUIREMENT(build_job_id)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_usage_res ON CACHE_USAGE(cache_resource_id)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_artifact_project ON BUILD_ARTIFACT(project_id, created_at DESC)");
+    }
+
+    @Override
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        onCreate(db);
+    }
+
+    public void upsertProject(@NonNull JSONObject project) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        long now = System.currentTimeMillis();
+        cv.put("id", project.optString("id"));
+        cv.put("owner_id", project.optString("owner_id", DEFAULT_OWNER_ID));
+        cv.put("name", project.optString("name", "Untitled App"));
+        cv.put("package_name", project.optString("package_name", "com.example.app"));
+        cv.put("framework", project.optString("framework", "native_android"));
+        cv.put("language", project.optString("language", "kotlin"));
+        cv.put("source_location", project.optString("source_location", ""));
+        JSONObject cfg = project.optJSONObject("configuration");
+        cv.put("configuration", cfg != null ? cfg.toString() : project.optString("configuration", "{}"));
+        cv.put("created_at", project.optLong("created_at", now));
+        cv.put("updated_at", project.optLong("updated_at", now));
+        db.insertWithOnConflict("PROJECT", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getProject(@NonNull String projectId, @NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("PROJECT", null, "id=? AND owner_id=?",
+                new String[]{projectId, ownerId}, null, null, null)) {
+            if (c.moveToFirst()) return projectFromCursor(c);
+        }
+        return null;
+    }
+
+    @NonNull
+    public List<JSONObject> listProjects(@NonNull String ownerId) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("PROJECT", null, "owner_id=?",
+                new String[]{ownerId}, null, null, "updated_at DESC")) {
+            while (c.moveToNext()) out.add(projectFromCursor(c));
+        }
+        return out;
+    }
+
+    public boolean deleteProject(@NonNull String projectId, @NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.delete("SIGNING_CONFIG", "project_id=? AND owner_id=?", new String[]{projectId, ownerId});
+        return db.delete("PROJECT", "id=? AND owner_id=?", new String[]{projectId, ownerId}) > 0;
+    }
+
+    @NonNull
+    private static JSONObject projectFromCursor(@NonNull Cursor c) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+            obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+            obj.put("name", c.getString(c.getColumnIndexOrThrow("name")));
+            obj.put("package_name", c.getString(c.getColumnIndexOrThrow("package_name")));
+            obj.put("framework", c.getString(c.getColumnIndexOrThrow("framework")));
+            obj.put("language", c.getString(c.getColumnIndexOrThrow("language")));
+            obj.put("source_location", c.getString(c.getColumnIndexOrThrow("source_location")));
+            String cfgRaw = c.getString(c.getColumnIndexOrThrow("configuration"));
+            try {
+                obj.put("configuration", new JSONObject(cfgRaw != null ? cfgRaw : "{}"));
+            } catch (Exception e) {
+                obj.put("configuration", new JSONObject());
+            }
+            obj.put("created_at", c.getLong(c.getColumnIndexOrThrow("created_at")));
+            obj.put("updated_at", c.getLong(c.getColumnIndexOrThrow("updated_at")));
+        } catch (Exception ignored) {
+        }
+        return obj;
+    }
+
+    public void createBuildJob(@NonNull String id, @NonNull String projectId, @NonNull String ownerId,
+                               @NonNull String buildType, @NonNull String outputFormat, @NonNull String logPath) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("id", id);
+        cv.put("project_id", projectId);
+        cv.put("owner_id", ownerId);
+        cv.put("status", BuildPipelineState.CREATED.name());
+        cv.put("build_type", buildType);
+        cv.put("output_format", outputFormat);
+        cv.put("resource_preparation_status", "PENDING");
+        cv.put("cache_hit_count", 0);
+        cv.put("cache_miss_count", 0);
+        cv.put("offline_mode", 0);
+        cv.put("started_at", System.currentTimeMillis());
+        cv.put("completed_at", 0L);
+        cv.put("error_summary", "");
+        cv.put("log_path", logPath);
+        db.insertWithOnConflict("BUILD_JOB", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    public void updateBuildJobState(@NonNull String buildJobId, @NonNull BuildPipelineState state,
+                                    @Nullable String prepStatus, @Nullable String errorSummary) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("status", state.name());
+        if (prepStatus != null) cv.put("resource_preparation_status", prepStatus);
+        if (errorSummary != null) cv.put("error_summary", errorSummary);
+        if (state.isTerminal()) cv.put("completed_at", System.currentTimeMillis());
+        db.update("BUILD_JOB", cv, "id=?", new String[]{buildJobId});
+    }
+
+    public void updateBuildJobManifest(@NonNull String buildJobId, @NonNull String manifestId,
+                                       @NonNull String manifestJson, int cacheHits, int cacheMisses, boolean offlineMode) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("requirements_manifest_id", manifestId);
+        cv.put("manifest_json", manifestJson);
+        cv.put("cache_hit_count", cacheHits);
+        cv.put("cache_miss_count", cacheMisses);
+        cv.put("offline_mode", offlineMode ? 1 : 0);
+        db.update("BUILD_JOB", cv, "id=?", new String[]{buildJobId});
+    }
+
+    public void replaceBuildRequirements(@NonNull String buildJobId, @NonNull List<JSONObject> reqs) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            db.delete("BUILD_REQUIREMENT", "build_job_id=?", new String[]{buildJobId});
+            for (JSONObject r : reqs) {
+                ContentValues cv = new ContentValues();
+                cv.put("id", r.optString("id"));
+                cv.put("build_job_id", buildJobId);
+                cv.put("resource_type", r.optString("resource_type"));
+                cv.put("resource_name", r.optString("resource_name"));
+                cv.put("required_version", r.optString("required_version"));
+                cv.put("compatibility", r.optString("compatibility", "EXACT"));
+                cv.put("resource_status", r.optString("resource_status", "PENDING"));
+                cv.put("cache_resource_id", r.optString("cache_resource_id", ""));
+                cv.put("details", r.optString("details", ""));
+                db.insertWithOnConflict("BUILD_REQUIREMENT", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    public void updateBuildRequirementStatus(@NonNull String reqId, @NonNull String status,
+                                             @Nullable String cacheResourceId, @Nullable String details) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("resource_status", status);
+        if (cacheResourceId != null) cv.put("cache_resource_id", cacheResourceId);
+        if (details != null) cv.put("details", details);
+        db.update("BUILD_REQUIREMENT", cv, "id=?", new String[]{reqId});
+    }
+
+    @Nullable
+    public JSONObject getBuildJob(@NonNull String buildJobId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("BUILD_JOB", null, "id=?", new String[]{buildJobId}, null, null, null)) {
+            if (c.moveToFirst()) return buildJobFromCursor(c, true);
+        }
+        return null;
+    }
+
+    @NonNull
+    public List<JSONObject> listBuildJobs(@Nullable String projectId, @NonNull String ownerId, int limit) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        String where = projectId != null && !projectId.isEmpty() ? "project_id=? AND owner_id=?" : "owner_id=?";
+        String[] args = projectId != null && !projectId.isEmpty() ? new String[]{projectId, ownerId} : new String[]{ownerId};
+        try (Cursor c = db.query("BUILD_JOB", null, where, args, null, null, "started_at DESC", String.valueOf(limit))) {
+            while (c.moveToNext()) out.add(buildJobFromCursor(c, false));
+        }
+        return out;
+    }
+
+    @NonNull
+    public List<JSONObject> listBuildRequirements(@NonNull String buildJobId) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("BUILD_REQUIREMENT", null, "build_job_id=?", new String[]{buildJobId}, null, null, null)) {
+            while (c.moveToNext()) {
+                JSONObject r = new JSONObject();
+                try {
+                    r.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+                    r.put("build_job_id", c.getString(c.getColumnIndexOrThrow("build_job_id")));
+                    r.put("resource_type", c.getString(c.getColumnIndexOrThrow("resource_type")));
+                    r.put("resource_name", c.getString(c.getColumnIndexOrThrow("resource_name")));
+                    r.put("required_version", c.getString(c.getColumnIndexOrThrow("required_version")));
+                    r.put("compatibility", c.getString(c.getColumnIndexOrThrow("compatibility")));
+                    r.put("resource_status", c.getString(c.getColumnIndexOrThrow("resource_status")));
+                    r.put("cache_resource_id", c.getString(c.getColumnIndexOrThrow("cache_resource_id")));
+                    r.put("details", c.getString(c.getColumnIndexOrThrow("details")));
+                } catch (Exception ignored) {
+                }
+                out.add(r);
+            }
+        }
+        return out;
+    }
+
+    @NonNull
+    private JSONObject buildJobFromCursor(@NonNull Cursor c, boolean includeRequirements) {
+        JSONObject obj = new JSONObject();
+        try {
+            String id = c.getString(c.getColumnIndexOrThrow("id"));
+            obj.put("id", id);
+            obj.put("project_id", c.getString(c.getColumnIndexOrThrow("project_id")));
+            obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+            obj.put("status", c.getString(c.getColumnIndexOrThrow("status")));
+            obj.put("build_type", c.getString(c.getColumnIndexOrThrow("build_type")));
+            obj.put("output_format", c.getString(c.getColumnIndexOrThrow("output_format")));
+            obj.put("requirements_manifest_id", c.getString(c.getColumnIndexOrThrow("requirements_manifest_id")));
+            String mJson = c.getString(c.getColumnIndexOrThrow("manifest_json"));
+            if (mJson != null && !mJson.isEmpty()) {
+                try {
+                    obj.put("manifest", new JSONObject(mJson));
+                } catch (Exception ignored) {
+                }
+            }
+            obj.put("resource_preparation_status", c.getString(c.getColumnIndexOrThrow("resource_preparation_status")));
+            obj.put("cache_hit_count", c.getInt(c.getColumnIndexOrThrow("cache_hit_count")));
+            obj.put("cache_miss_count", c.getInt(c.getColumnIndexOrThrow("cache_miss_count")));
+            obj.put("offline_mode", c.getInt(c.getColumnIndexOrThrow("offline_mode")) == 1);
+            obj.put("started_at", c.getLong(c.getColumnIndexOrThrow("started_at")));
+            obj.put("completed_at", c.getLong(c.getColumnIndexOrThrow("completed_at")));
+            obj.put("error_summary", c.getString(c.getColumnIndexOrThrow("error_summary")));
+            obj.put("log_path", c.getString(c.getColumnIndexOrThrow("log_path")));
+            if (includeRequirements) {
+                JSONArray reqArr = new JSONArray();
+                for (JSONObject r : listBuildRequirements(id)) reqArr.put(r);
+                obj.put("requirements", reqArr);
+            }
+        } catch (Exception ignored) {
+        }
+        return obj;
+    }
+
+    public void upsertCacheResource(@NonNull JSONObject res) {
+        SQLiteDatabase db = getWritableDatabase();
+        long now = System.currentTimeMillis();
+        ContentValues cv = new ContentValues();
+        cv.put("id", res.optString("id"));
+        cv.put("resource_type", res.optString("resource_type"));
+        cv.put("resource_name", res.optString("resource_name"));
+        cv.put("version", res.optString("version"));
+        cv.put("platform", res.optString("platform", "linux"));
+        cv.put("architecture", res.optString("architecture", "aarch64"));
+        cv.put("distribution_id", res.optString("distribution_id", "official"));
+        cv.put("checksum", res.optString("checksum", ""));
+        cv.put("source_repository", res.optString("source_repository", "official"));
+        cv.put("storage_location", res.optString("storage_location", ""));
+        cv.put("size_bytes", res.optLong("size_bytes", 0L));
+        cv.put("verification_status", res.optString("verification_status", "VERIFIED"));
+        cv.put("installation_status", res.optString("installation_status", "INSTALLED"));
+        cv.put("compatibility_metadata", res.optString("compatibility_metadata", "{}"));
+        cv.put("pinned", res.optBoolean("pinned", false) ? 1 : 0);
+        cv.put("usage_count", res.optInt("usage_count", 0));
+        cv.put("last_used_at", res.optLong("last_used_at", now));
+        cv.put("created_at", res.optLong("created_at", now));
+        db.insertWithOnConflict("GLOBAL_CACHE_RESOURCE", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getCacheResource(@NonNull String id) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("GLOBAL_CACHE_RESOURCE", null, "id=?", new String[]{id}, null, null, null)) {
+            if (c.moveToFirst()) return cacheResourceFromCursor(c);
+        }
+        return null;
+    }
+
+    @NonNull
+    public List<JSONObject> listCacheResources(@Nullable String resourceType) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        String where = resourceType != null && !resourceType.isEmpty() ? "resource_type=?" : null;
+        String[] args = where != null ? new String[]{resourceType} : null;
+        try (Cursor c = db.query("GLOBAL_CACHE_RESOURCE", null, where, args, null, null, "last_used_at DESC")) {
+            while (c.moveToNext()) out.add(cacheResourceFromCursor(c));
+        }
+        return out;
+    }
+
+    public void recordCacheUsage(@NonNull String usageId, @NonNull String cacheResourceId,
+                                 @NonNull String buildJobId, @NonNull String projectId) {
+        SQLiteDatabase db = getWritableDatabase();
+        long now = System.currentTimeMillis();
+        ContentValues cv = new ContentValues();
+        cv.put("id", usageId);
+        cv.put("cache_resource_id", cacheResourceId);
+        cv.put("build_job_id", buildJobId);
+        cv.put("project_id", projectId);
+        cv.put("usage_timestamp", now);
+        db.insertWithOnConflict("CACHE_USAGE", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        db.execSQL("UPDATE GLOBAL_CACHE_RESOURCE SET usage_count = usage_count + 1, last_used_at = ? WHERE id = ?",
+            new Object[]{now, cacheResourceId});
+    }
+
+    public void setCacheResourcePinned(@NonNull String id, boolean pinned) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("pinned", pinned ? 1 : 0);
+        db.update("GLOBAL_CACHE_RESOURCE", cv, "id=?", new String[]{id});
+    }
+
+    public void updateCacheVerificationStatus(@NonNull String id, @NonNull String verificationStatus) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("verification_status", verificationStatus);
+        db.update("GLOBAL_CACHE_RESOURCE", cv, "id=?", new String[]{id});
+    }
+
+    public boolean deleteCacheResource(@NonNull String id) {
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("GLOBAL_CACHE_RESOURCE", "id=?", new String[]{id}) > 0;
+    }
+
+    @NonNull
+    public JSONObject getCacheHitMissTotals() {
+        JSONObject out = new JSONObject();
+        SQLiteDatabase db = getReadableDatabase();
+        long hits = 0L;
+        long misses = 0L;
+        try (Cursor c = db.rawQuery("SELECT COALESCE(SUM(cache_hit_count),0), COALESCE(SUM(cache_miss_count),0) FROM BUILD_JOB", null)) {
+            if (c.moveToFirst()) {
+                hits = c.getLong(0);
+                misses = c.getLong(1);
+            }
+        }
+        long total = hits + misses;
+        double hitRate = total > 0 ? (hits * 100.0 / total) : 0.0;
+        double missRate = total > 0 ? (misses * 100.0 / total) : 0.0;
+        try {
+            out.put("total_hits", hits);
+            out.put("total_misses", misses);
+            out.put("hit_rate_percent", Math.round(hitRate * 10.0) / 10.0);
+            out.put("miss_rate_percent", Math.round(missRate * 10.0) / 10.0);
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    @NonNull
+    private static JSONObject cacheResourceFromCursor(@NonNull Cursor c) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+            obj.put("resource_type", c.getString(c.getColumnIndexOrThrow("resource_type")));
+            obj.put("resource_name", c.getString(c.getColumnIndexOrThrow("resource_name")));
+            obj.put("version", c.getString(c.getColumnIndexOrThrow("version")));
+            obj.put("platform", c.getString(c.getColumnIndexOrThrow("platform")));
+            obj.put("architecture", c.getString(c.getColumnIndexOrThrow("architecture")));
+            obj.put("distribution_id", c.getString(c.getColumnIndexOrThrow("distribution_id")));
+            obj.put("checksum", c.getString(c.getColumnIndexOrThrow("checksum")));
+            obj.put("source_repository", c.getString(c.getColumnIndexOrThrow("source_repository")));
+            obj.put("storage_location", c.getString(c.getColumnIndexOrThrow("storage_location")));
+            obj.put("size_bytes", c.getLong(c.getColumnIndexOrThrow("size_bytes")));
+            obj.put("verification_status", c.getString(c.getColumnIndexOrThrow("verification_status")));
+            obj.put("installation_status", c.getString(c.getColumnIndexOrThrow("installation_status")));
+            obj.put("compatibility_metadata", c.getString(c.getColumnIndexOrThrow("compatibility_metadata")));
+            obj.put("pinned", c.getInt(c.getColumnIndexOrThrow("pinned")) == 1);
+            obj.put("usage_count", c.getInt(c.getColumnIndexOrThrow("usage_count")));
+            obj.put("last_used_at", c.getLong(c.getColumnIndexOrThrow("last_used_at")));
+            obj.put("created_at", c.getLong(c.getColumnIndexOrThrow("created_at")));
+        } catch (Exception ignored) {
+        }
+        return obj;
+    }
+
+    public void upsertDownloadJob(@NonNull JSONObject dl) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("id", dl.optString("id"));
+        cv.put("resource_id", dl.optString("resource_id"));
+        cv.put("resource_name", dl.optString("resource_name"));
+        cv.put("resource_type", dl.optString("resource_type"));
+        cv.put("version", dl.optString("version"));
+        cv.put("status", dl.optString("status", "DOWNLOADING"));
+        cv.put("source", dl.optString("source", ""));
+        cv.put("bytes_downloaded", dl.optLong("bytes_downloaded", 0L));
+        cv.put("total_bytes", dl.optLong("total_bytes", 0L));
+        cv.put("checksum_status", dl.optString("checksum_status", "PENDING"));
+        cv.put("retry_count", dl.optInt("retry_count", 0));
+        cv.put("error_message", dl.optString("error_message", ""));
+        cv.put("started_at", dl.optLong("started_at", System.currentTimeMillis()));
+        cv.put("completed_at", dl.optLong("completed_at", 0L));
+        db.insertWithOnConflict("DOWNLOAD_JOB", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @NonNull
+    public List<JSONObject> listDownloadJobs(int limit) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("DOWNLOAD_JOB", null, null, null, null, null, "started_at DESC", String.valueOf(limit))) {
+            while (c.moveToNext()) {
+                JSONObject obj = new JSONObject();
+                try {
+                    obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+                    obj.put("resource_id", c.getString(c.getColumnIndexOrThrow("resource_id")));
+                    obj.put("resource_name", c.getString(c.getColumnIndexOrThrow("resource_name")));
+                    obj.put("resource_type", c.getString(c.getColumnIndexOrThrow("resource_type")));
+                    obj.put("version", c.getString(c.getColumnIndexOrThrow("version")));
+                    obj.put("status", c.getString(c.getColumnIndexOrThrow("status")));
+                    obj.put("source", c.getString(c.getColumnIndexOrThrow("source")));
+                    obj.put("bytes_downloaded", c.getLong(c.getColumnIndexOrThrow("bytes_downloaded")));
+                    obj.put("total_bytes", c.getLong(c.getColumnIndexOrThrow("total_bytes")));
+                    obj.put("checksum_status", c.getString(c.getColumnIndexOrThrow("checksum_status")));
+                    obj.put("retry_count", c.getInt(c.getColumnIndexOrThrow("retry_count")));
+                    obj.put("error_message", c.getString(c.getColumnIndexOrThrow("error_message")));
+                    obj.put("started_at", c.getLong(c.getColumnIndexOrThrow("started_at")));
+                    obj.put("completed_at", c.getLong(c.getColumnIndexOrThrow("completed_at")));
+                } catch (Exception ignored) {
+                }
+                out.add(obj);
+            }
+        }
+        return out;
+    }
+
+    public void insertArtifact(@NonNull JSONObject artifact) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("id", artifact.optString("id"));
+        cv.put("build_job_id", artifact.optString("build_job_id"));
+        cv.put("project_id", artifact.optString("project_id"));
+        cv.put("owner_id", artifact.optString("owner_id", DEFAULT_OWNER_ID));
+        cv.put("artifact_type", artifact.optString("artifact_type", "apk"));
+        cv.put("storage_location", artifact.optString("storage_location"));
+        cv.put("file_size", artifact.optLong("file_size", 0L));
+        cv.put("sha256", artifact.optString("sha256", ""));
+        cv.put("verification_status", artifact.optString("verification_status", "VERIFIED"));
+        JSONObject meta = artifact.optJSONObject("metadata");
+        cv.put("metadata_json", meta != null ? meta.toString() : artifact.optString("metadata_json", "{}"));
+        cv.put("created_at", artifact.optLong("created_at", System.currentTimeMillis()));
+        db.insertWithOnConflict("BUILD_ARTIFACT", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getArtifact(@NonNull String artifactId, @NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("BUILD_ARTIFACT", null, "id=? AND owner_id=?",
+                new String[]{artifactId, ownerId}, null, null, null)) {
+            if (c.moveToFirst()) return artifactFromCursor(c);
+        }
+        return null;
+    }
+
+    @NonNull
+    public List<JSONObject> listArtifacts(@Nullable String projectId, @NonNull String ownerId) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        String where = projectId != null && !projectId.isEmpty() ? "project_id=? AND owner_id=?" : "owner_id=?";
+        String[] args = projectId != null && !projectId.isEmpty() ? new String[]{projectId, ownerId} : new String[]{ownerId};
+        try (Cursor c = db.query("BUILD_ARTIFACT", null, where, args, null, null, "created_at DESC")) {
+            while (c.moveToNext()) out.add(artifactFromCursor(c));
+        }
+        return out;
+    }
+
+    public boolean updateArtifactLocationAndMetadata(@NonNull String artifactId, @NonNull String ownerId,
+                                                     @NonNull String storageLocation, @NonNull JSONObject metadata) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("storage_location", storageLocation);
+        cv.put("metadata_json", metadata.toString());
+        return db.update("BUILD_ARTIFACT", cv, "id=? AND owner_id=?",
+            new String[]{artifactId, ownerId}) > 0;
+    }
+
+    public boolean deleteArtifact(@NonNull String artifactId, @NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("BUILD_ARTIFACT", "id=? AND owner_id=?",
+            new String[]{artifactId, ownerId}) > 0;
+    }
+
+    @NonNull
+    private static JSONObject artifactFromCursor(@NonNull Cursor c) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+            obj.put("build_job_id", c.getString(c.getColumnIndexOrThrow("build_job_id")));
+            obj.put("project_id", c.getString(c.getColumnIndexOrThrow("project_id")));
+            obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+            obj.put("artifact_type", c.getString(c.getColumnIndexOrThrow("artifact_type")));
+            obj.put("storage_location", c.getString(c.getColumnIndexOrThrow("storage_location")));
+            obj.put("file_size", c.getLong(c.getColumnIndexOrThrow("file_size")));
+            obj.put("sha256", c.getString(c.getColumnIndexOrThrow("sha256")));
+            obj.put("verification_status", c.getString(c.getColumnIndexOrThrow("verification_status")));
+            String metaRaw = c.getString(c.getColumnIndexOrThrow("metadata_json"));
+            try {
+                obj.put("metadata", new JSONObject(metaRaw != null ? metaRaw : "{}"));
+            } catch (Exception e) {
+                obj.put("metadata", new JSONObject());
+            }
+            obj.put("created_at", c.getLong(c.getColumnIndexOrThrow("created_at")));
+        } catch (Exception ignored) {
+        }
+        return obj;
+    }
+
+    public void upsertSigningConfig(@NonNull JSONObject sc) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        cv.put("id", sc.optString("id"));
+        cv.put("owner_id", sc.optString("owner_id", DEFAULT_OWNER_ID));
+        cv.put("project_id", sc.optString("project_id"));
+        cv.put("secure_keystore_reference", sc.optString("secure_keystore_reference"));
+        cv.put("key_alias", sc.optString("key_alias"));
+        cv.put("subject_dn", sc.optString("subject_dn", ""));
+        cv.put("sha256_fingerprint", sc.optString("sha256_fingerprint", ""));
+        cv.put("created_at", sc.optLong("created_at", System.currentTimeMillis()));
+        db.insertWithOnConflict("SIGNING_CONFIG", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getSigningConfigForProject(@NonNull String projectId, @NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("SIGNING_CONFIG", null, "project_id=? AND owner_id=?",
+                new String[]{projectId, ownerId}, null, null, "created_at DESC", "1")) {
+            if (c.moveToFirst()) return signingFromCursor(c);
+        }
+        return null;
+    }
+
+    @NonNull
+    public List<JSONObject> listSigningConfigs(@NonNull String ownerId) {
+        List<JSONObject> out = new ArrayList<>();
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("SIGNING_CONFIG", null, "owner_id=?", new String[]{ownerId}, null, null, "created_at DESC")) {
+            while (c.moveToNext()) out.add(signingFromCursor(c));
+        }
+        return out;
+    }
+
+    public boolean deleteSigningConfig(@NonNull String id, @NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("SIGNING_CONFIG", "id=? AND owner_id=?", new String[]{id, ownerId}) > 0;
+    }
+
+    public void upsertGithubConfig(@NonNull JSONObject cfg) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        long now = System.currentTimeMillis();
+        cv.put("owner_id", cfg.optString("owner_id", DEFAULT_OWNER_ID));
+        cv.put("connected", cfg.optBoolean("connected", false) ? 1 : 0);
+        cv.put("github_username", cfg.optString("github_username", ""));
+        cv.put("token_encrypted", cfg.optString("token_encrypted", ""));
+        cv.put("token_iv", cfg.optString("token_iv", ""));
+        cv.put("token_masked", cfg.optString("token_masked", ""));
+        cv.put("repo_owner", cfg.optString("repo_owner", ""));
+        cv.put("repo_name", cfg.optString("repo_name", ""));
+        cv.put("repo_url", cfg.optString("repo_url", ""));
+        cv.put("branch", cfg.optString("branch", "main"));
+        cv.put("default_commit_message", cfg.optString("default_commit_message", "Update project files from Hybrid APK Studio"));
+        cv.put("author_name", cfg.optString("author_name", ""));
+        cv.put("author_email", cfg.optString("author_email", ""));
+        cv.put("last_tested_at", cfg.optLong("last_tested_at", 0L));
+        cv.put("last_test_status", cfg.optString("last_test_status", ""));
+        cv.put("updated_at", cfg.optLong("updated_at", now));
+        db.insertWithOnConflict("GITHUB_CONFIG", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getGithubConfigRaw(@NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("GITHUB_CONFIG", null, "owner_id=?",
+                new String[]{ownerId}, null, null, null)) {
+            if (c.moveToFirst()) {
+                JSONObject obj = new JSONObject();
+                try {
+                    obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+                    obj.put("connected", c.getInt(c.getColumnIndexOrThrow("connected")) == 1);
+                    obj.put("github_username", c.getString(c.getColumnIndexOrThrow("github_username")));
+                    obj.put("token_encrypted", c.getString(c.getColumnIndexOrThrow("token_encrypted")));
+                    obj.put("token_iv", c.getString(c.getColumnIndexOrThrow("token_iv")));
+                    obj.put("token_masked", c.getString(c.getColumnIndexOrThrow("token_masked")));
+                    obj.put("repo_owner", c.getString(c.getColumnIndexOrThrow("repo_owner")));
+                    obj.put("repo_name", c.getString(c.getColumnIndexOrThrow("repo_name")));
+                    obj.put("repo_url", c.getString(c.getColumnIndexOrThrow("repo_url")));
+                    obj.put("branch", c.getString(c.getColumnIndexOrThrow("branch")));
+                    obj.put("default_commit_message", c.getString(c.getColumnIndexOrThrow("default_commit_message")));
+                    obj.put("author_name", c.getString(c.getColumnIndexOrThrow("author_name")));
+                    obj.put("author_email", c.getString(c.getColumnIndexOrThrow("author_email")));
+                    obj.put("last_tested_at", c.getLong(c.getColumnIndexOrThrow("last_tested_at")));
+                    obj.put("last_test_status", c.getString(c.getColumnIndexOrThrow("last_test_status")));
+                    obj.put("updated_at", c.getLong(c.getColumnIndexOrThrow("updated_at")));
+                } catch (Exception ignored) {
+                }
+                return obj;
+            }
+        }
+        return null;
+    }
+
+    public boolean deleteGithubConfig(@NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("GITHUB_CONFIG", "owner_id=?", new String[]{ownerId}) > 0;
+    }
+
+    @NonNull
+    private static JSONObject signingFromCursor(@NonNull Cursor c) {
+        JSONObject obj = new JSONObject();
+        try {
+            obj.put("id", c.getString(c.getColumnIndexOrThrow("id")));
+            obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+            obj.put("project_id", c.getString(c.getColumnIndexOrThrow("project_id")));
+            obj.put("secure_keystore_reference", c.getString(c.getColumnIndexOrThrow("secure_keystore_reference")));
+            obj.put("key_alias", c.getString(c.getColumnIndexOrThrow("key_alias")));
+            obj.put("subject_dn", c.getString(c.getColumnIndexOrThrow("subject_dn")));
+            obj.put("sha256_fingerprint", c.getString(c.getColumnIndexOrThrow("sha256_fingerprint")));
+            obj.put("created_at", c.getLong(c.getColumnIndexOrThrow("created_at")));
+        } catch (Exception ignored) {
+        }
+        return obj;
+    }
+}

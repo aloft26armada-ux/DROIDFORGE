@@ -1,0 +1,73 @@
+name: Build Merged Termux All-in-One APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        package_variant: [ apt-android-7 ]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          fetch-depth: 1
+
+      - name: Install native X11 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison patch python3
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Cache Gradle & Android build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-merged-${{ hashFiles('**/*.gradle*', 'gradle.properties', '.gitmodules') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-merged-
+
+      - name: Fetch Termux:X11 native submodules
+        run: bash ./scripts/fetch-x11-submodules.sh
+
+      - name: Build merged debug APKs and X11 companion packages
+        env:
+          TERMUX_PACKAGE_VARIANT: ${{ matrix.package_variant }}
+          TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: "1"
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleDebug :shell-loader:buildCompanionPackage --stacktrace
+
+      - name: Upload merged debug APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: termux-all-in-one-${{ matrix.package_variant }}-debug-apks
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Termux:X11 companion packages (for com.termux)
+        uses: actions/upload-artifact@v4
+        with:
+          name: termux-x11-companion-packages
+          path: |
+            shell-loader/build/outputs/companion/termux-x11-*-all.deb
+            shell-loader/build/outputs/companion/termux-x11-*-any.pkg.tar.xz

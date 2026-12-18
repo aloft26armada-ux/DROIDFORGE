@@ -1,0 +1,179 @@
+apply plugin: 'com.android.library'
+apply plugin: 'maven-publish'
+
+android {
+    namespace = "com.termux.shared"
+
+    compileSdkVersion project.properties.compileSdkVersion.toInteger()
+    buildToolsVersion project.properties.buildToolsVersion
+    ndkVersion = System.getenv("JITPACK_NDK_VERSION") ?: project.properties.ndkVersion
+
+    dependencies {
+        implementation "androidx.appcompat:appcompat:1.6.1"
+        implementation "androidx.annotation:annotation:1.9.0"
+        implementation "androidx.core:core:1.13.1"
+        implementation "com.google.android.material:material:1.12.0"
+        implementation "com.google.guava:guava:24.1-jre"
+        implementation "io.noties.markwon:core:$markwonVersion"
+        implementation "io.noties.markwon:ext-strikethrough:$markwonVersion"
+        implementation "io.noties.markwon:linkify:$markwonVersion"
+        implementation "io.noties.markwon:recycler:$markwonVersion"
+        implementation "org.lsposed.hiddenapibypass:hiddenapibypass:6.1"
+
+        implementation "androidx.window:window:1.1.0"
+
+        // Do not increment version higher than 2.5 or there
+        // will be runtime exceptions on android < 8
+        // due to missing classes like java.nio.file.Path.
+        implementation "commons-io:commons-io:2.5"
+
+        implementation project(":terminal-view")
+
+        implementation "com.termux:termux-am-library:v2.0.0"
+    }
+
+    defaultConfig {
+        compileSdkVersion project.properties.compileSdkVersion.toInteger()
+        minSdkVersion project.properties.minSdkVersion.toInteger()
+        targetSdkVersion project.properties.targetSdkVersion.toInteger()
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        if (!rootProject.ext.isArm64LinuxHost) {
+            externalNativeBuild {
+                ndkBuild {
+                    cppFlags ''
+                }
+            }
+        } else {
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        // Flag to enable support for the new language APIs
+        coreLibraryDesugaringEnabled true
+
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    if (!rootProject.ext.isArm64LinuxHost) {
+        externalNativeBuild {
+            ndkBuild {
+                path file('src/main/cpp/Android.mk')
+            }
+        }
+    } else {
+        sourceSets {
+            main {
+                jniLibs.srcDirs += layout.buildDirectory.dir("generated/arm64JniLibs").get().asFile
+            }
+        }
+    }
+
+    publishing {
+        multipleVariants {
+            withSourcesJar()
+            withJavadocJar()
+            allVariants()
+        }
+    }
+}
+
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+    androidTestImplementation "androidx.test.ext:junit:1.1.5"
+    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:1.1.5"
+}
+
+task sourceJar(type: Jar) {
+    from android.sourceSets.main.java.srcDirs
+    archiveClassifier = "sources"
+}
+
+afterEvaluate {
+    publishing {
+        publications {
+            // Creates a Maven publication called "release".
+            release(MavenPublication) {
+                from components.default
+                groupId = 'com.termux'
+                artifactId = 'termux-shared'
+                version = '0.118.0'
+                artifact(sourceJar)
+            }
+        }
+    }
+}
+
+if (rootProject.ext.isArm64LinuxHost) {
+    tasks.register("buildArm64NativeLocalSocket") {
+        def cppDir = file("src/main/cpp")
+        def srcFile = new File(cppDir, "local-socket.cpp")
+        def outSo = layout.buildDirectory.file("generated/arm64JniLibs/arm64-v8a/liblocal-socket.so").get().asFile
+        inputs.file(srcFile)
+        outputs.file(outSo)
+        doLast {
+            outSo.parentFile.mkdirs()
+            rootProject.ext.ensureTermuxHostPackages([
+                "clang++": "clang",
+                "ld.lld" : "lld"
+            ])
+            def clangxx = rootProject.ext.findTermuxTool("clang++")
+            def sysroot = rootProject.ext.resolveNdkSysroot(project)
+            def libDirApi = new File(sysroot, "usr/lib/aarch64-linux-android/24")
+            def libDirBase = new File(sysroot, "usr/lib/aarch64-linux-android")
+            def cxxInc = new File(sysroot, "usr/include/c++/v1")
+            def libcxxStatic = new File(libDirBase, "libc++_static.a")
+            def libcxxAbi = new File(libDirBase, "libc++abi.a")
+
+            def cmd = [
+                clangxx,
+                "--target=aarch64-linux-android24",
+                "--sysroot=${sysroot.absolutePath}",
+                "-fuse-ld=lld",
+                "-shared", "-fPIC", "-O2", "-std=c++17",
+                "-DANDROID", "-ffunction-sections", "-fdata-sections",
+                "-Qunused-arguments",
+                "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-Wl,--build-id=sha1"
+            ]
+            if (cxxInc.isDirectory()) {
+                cmd += ["-nostdinc++", "-isystem", cxxInc.absolutePath]
+            }
+            def runtimeLibFlags = rootProject.ext.resolveNdkRuntimeLibDirs(project).collect { "-L${it}" }
+            cmd += [
+                "-L${libDirApi.absolutePath}",
+                "-L${libDirBase.absolutePath}"
+            ] + runtimeLibFlags + [
+                srcFile.absolutePath
+            ]
+            if (libcxxStatic.exists() && libcxxAbi.exists()) {
+                cmd += [
+                    "-nostdlib++",
+                    "-Wl,--start-group",
+                    libcxxStatic.absolutePath,
+                    libcxxAbi.absolutePath,
+                    "-Wl,--end-group"
+                ]
+            } else {
+                cmd += ["-static-libstdc++"]
+            }
+            cmd += ["-llog", "-lc", "-lm", "-ldl", "-o", outSo.absolutePath]
+
+            logger.lifecycle("[ARM64 Native] Building ${outSo.name} -> ${outSo}")
+            rootProject.ext.execChecked(cmd, cppDir)
+        }
+    }
+
+    tasks.matching { it.name in ["mergeDebugJniLibFolders", "mergeReleaseJniLibFolders", "mergeDebugNativeLibs", "mergeReleaseNativeLibs"] }.configureEach {
+        dependsOn "buildArm64NativeLocalSocket"
+    }
+}

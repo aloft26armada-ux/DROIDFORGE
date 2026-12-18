@@ -1,0 +1,286 @@
+import org.gradle.api.artifacts.ProjectDependency
+
+apply plugin: 'com.android.library'
+apply from: 'version.gradle'
+
+rootProject.subprojects.each { p -> if (p != project) project.evaluationDependsOn(p.path) }
+
+// The application module that actually ships this library, found by real
+// dependency relationship rather than "has the application plugin".
+def hostProjects = rootProject.subprojects.findAll { p ->
+    p != project && p.plugins.hasPlugin('com.android.application') &&
+    p.configurations.findByName('implementation')?.dependencies?.any {
+        it instanceof ProjectDependency && it.path == project.path
+    }
+}
+if (hostProjects.isEmpty())
+    throw new GradleException("No application module depends on :${project.name}; cannot determine APPLICATION_ID")
+if (hostProjects.size() > 1)
+    throw new GradleException("Multiple application modules depend on :${project.name} (${hostProjects.collect { it.path }}); cannot determine which one is the real host")
+def hostProject = hostProjects[0]
+def hostApplicationId = hostProject.android.defaultConfig.applicationId ?: hostProject.android.namespace
+def aidlHeaders = layout.buildDirectory.dir('generated/aidl_headers').get().asFile
+
+android {
+    namespace 'com.termux.x11'
+    //noinspection GrDeprecatedAPIUsage
+    compileSdkVersion project.properties.compileSdkVersion.toInteger()
+    buildToolsVersion project.properties.buildToolsVersion
+    ndkVersion termuxX11NdkVersion
+    defaultConfig {
+        minSdkVersion project.properties.minSdkVersion.toInteger()
+        targetSdkVersion project.properties.targetSdkVersion.toInteger()
+        buildConfigField "String", "VERSION_NAME", "\"${termuxX11VersionName}\""
+        buildConfigField "String", "COMMIT", "\"" + ({ try { "git rev-parse HEAD".execute().text.trim() } catch (Exception ignored) { "" } }() ?: (System.getenv('CURRENT_COMMIT') ?: "NO_COMMIT")) + "\""
+        buildConfigField "String", "APPLICATION_ID", "\"${hostApplicationId}\""
+
+        consumerProguardFiles 'proguard-rules.pro'
+        if (!rootProject.ext.isArm64LinuxHost) {
+            externalNativeBuild.cmake.arguments "-DLOADER=$rootDir/shell-loader/src/main/c/loader.cpp", "-DAIDL_HEADERS=$aidlHeaders", "-DAPPLICATION_ID=$hostApplicationId"
+        } else {
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+        }
+    }
+
+    compileOptions.sourceCompatibility JavaVersion.VERSION_11
+    compileOptions.targetCompatibility JavaVersion.VERSION_11
+    if (!rootProject.ext.isArm64LinuxHost) {
+        externalNativeBuild.cmake.path "src/main/cpp/CMakeLists.txt"
+    } else {
+        sourceSets {
+            main {
+                jniLibs.srcDirs += layout.buildDirectory.dir("generated/arm64JniLibs").get().asFile
+            }
+        }
+    }
+    packagingOptions.jniLibs.useLegacyPackaging false
+    buildFeatures.aidl false
+    buildFeatures.buildConfig true
+}
+
+dependencies {
+    implementation platform("org.jetbrains.kotlin:kotlin-bom:2.0.21")
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:2.0.21"
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7'
+    implementation 'androidx.preference:preference:1.2.1'
+    compileOnly project(':shell-loader:stub')
+}
+afterEvaluate {
+    tasks.register("generatePrefs") {
+        //noinspection UnnecessaryQualifiedReference
+        def xml = groovy.xml.DOMBuilder.parse((new StringReader(file('src/main/res/xml/preferences.xml').text)))
+        def preferenceNodes = xml.documentElement.getElementsByTagName("*")
+        def preferences = []
+
+        for (int i = 0; i < preferenceNodes.length; i++) {
+            def node = preferenceNodes.item(i)
+            if (node.nodeName == 'EditTextPreference' && node.getAttribute("app:key") != "extra_keys_config")
+                preferences << [ type: 'String',  key: node.getAttribute("app:key"), default: node.getAttribute("app:defaultValue") ]
+            else if (node.nodeName == 'SeekBarPreference')
+                preferences << [ type: 'Int', key: node.getAttribute("app:key"), default: node.getAttribute("app:defaultValue") ]
+            else if (node.nodeName == 'ListPreference') {
+                def entries = node.getAttribute("app:entries")
+                def values = node.getAttribute("app:entryValues")
+                preferences << [type: 'List', key: node.getAttribute("app:key"), default: node.getAttribute("app:defaultValue"),
+                                entries: entries.substring(7, entries.length()), values: values.substring(7, values.length())]
+            }
+            else if (node.nodeName == 'SwitchPreferenceCompat')
+                preferences << [ type: 'Boolean',  key: node.getAttribute("app:key"), default: node.getAttribute("app:defaultValue") ]
+        }
+
+        def out = file('build/generated/java/com/termux/x11/Prefs.java')
+        out.getParentFile().exists() || out.getParentFile().mkdirs()
+        out.delete()
+        out.createNewFile()
+
+        out << 'package com.termux.x11;\n'
+        out << 'import java.util.HashMap;\n'
+        out << 'import android.content.Context;\n'
+        out << 'import android.content.SharedPreferences;\n'
+        out << 'import com.termux.x11.utils.TermuxX11ExtraKeys;\n'
+        out << '\n'
+        out << 'public class Prefs extends LoriePreferences.PrefsProto {\n'
+        preferences.each {
+            if (it.type == 'Int' || it.type == 'Boolean')
+                out << "  public final ${it.type}Preference ${it.key} = new ${it.type}Preference(\"${it.key}\", ${it.default});\n"
+            else if (it.type == 'String')
+                out << "  public final StringPreference ${it.key} = new StringPreference(\"${it.key}\", \"${it.default}\");\n"
+            else if (it.type == 'List')
+                out << "  public final ${it.type}Preference ${it.key} = new ${it.type}Preference(\"${it.key}\", \"${it.default}\", R.array.${it.entries}, R.array.${it.values});\n"
+        }
+        out << '  public final StringPreference extra_keys_config = new StringPreference("extra_keys_config", TermuxX11ExtraKeys.DEFAULT_IVALUE_EXTRA_KEYS);\n'
+        out << '  public final HashMap<String, Preference> keys = new HashMap<>() {{\n'
+        preferences.each { out << '    put("' + it.key + '", ' + it.key + ');\n' }
+        out << '    put("extra_keys_config", extra_keys_config);\n'
+        out << '  }};\n'
+        out << '\n'
+        out << '  public Prefs() {}\n'
+        out << '\n'
+        out << '  @Override\n'
+        out << '  public void attach(Context ctx, SharedPreferences preferences) {\n'
+        out << '    super.attach(ctx, preferences);\n'
+        out << '    Object legacyKeepScreenOn = preferences.getAll().get("keepScreenOn");\n'
+        out << '    if (legacyKeepScreenOn instanceof Boolean && !preferences.contains("screenIdleTimeout"))\n'
+        out << '      preferences.edit().putString("screenIdleTimeout", (Boolean) legacyKeepScreenOn ? "never" : "system").commit();\n'
+        out << '  }\n'
+        out << '}\n'
+    }
+    android.sourceSets.main.java.srcDirs += 'build/generated/java'
+    preBuild.dependsOn generatePrefs
+
+    tasks.register("generateShortcuts") {
+        def out = file('build/generated/templateRes/xml/lorie_shortcuts.xml')
+        out.getParentFile().exists() || out.getParentFile().mkdirs()
+        out.text = file('src/main/templates/xml/shortcuts.xml').text
+                .replace('@@APPLICATION_ID@@', hostApplicationId)
+    }
+    android.sourceSets.main.res.srcDirs += 'build/generated/templateRes'
+    preBuild.dependsOn generateShortcuts
+}
+
+// Transaction codes and descriptors of the AIDL interfaces for native code, read directly from
+// pre-generated Java Binder stubs (no external host `aidl` binary required).
+def aidlJavaFiles = files(
+    'src/main/java/com/termux/x11/ICmdEntryInterface.java',
+    'src/main/java/com/termux/x11/IRemoteCmdImterface.java'
+)
+def generateAidlHeaders = tasks.register('generateAidlHeaders') {
+    inputs.files(aidlJavaFiles)
+    outputs.dir(aidlHeaders)
+    doLast {
+        aidlHeaders.deleteDir()
+        aidlHeaders.mkdirs()
+        aidlJavaFiles.files.each { java ->
+            def name = java.name - '.java', descriptor = java.text =~ /DESCRIPTOR = "([^"]+)"/
+            def codes = (java.text =~ /TRANSACTION_(\w+) = \(android\.os\.IBinder\.FIRST_CALL_TRANSACTION \+ (\d+)\)/)
+                    .collect { "    ${name}_${it[1]} = ${1 + (it[2] as int)}," }
+            if (descriptor)
+                new File(aidlHeaders, "${name}.h").text = "#pragma once\n#define ${name}_DESCRIPTOR \"${descriptor[0][1]}\"\nenum {\n${codes.join('\n')}\n};\n"
+        }
+    }
+}
+
+// Automatically populate the 16 native Termux:X11 C/C++ submodules if absent (e.g. unpacked from ZIP).
+def ensureX11Submodules = tasks.register('ensureX11Submodules') {
+    def cppDir = file('src/main/cpp')
+    def scriptFile = new File(rootDir, 'scripts/fetch-x11-submodules.sh')
+    def submodules = [
+        'bzip2', 'libepoxy', 'libfontenc', 'libtirpc', 'libx11', 'libxau',
+        'libxcvt', 'libxdmcp', 'libxfont', 'libxkbfile', 'libxshmfence',
+        'libxtrans', 'pixman', 'xkbcomp', 'xorgproto', 'xserver'
+    ]
+    doLast {
+        def missing = submodules.findAll { sm ->
+            def d = new File(cppDir, sm)
+            !d.exists() || (d.list()?.length ?: 0) == 0
+        }
+        if (!missing.isEmpty()) {
+            logger.lifecycle("Fetching missing Termux:X11 native submodules (${missing.size()}): ${missing.join(', ')}")
+            def bashBin = rootProject.ext.findTermuxTool('bash')
+            rootProject.ext.execChecked([bashBin, scriptFile.absolutePath], rootDir)
+        }
+    }
+}
+
+if (!rootProject.ext.isArm64LinuxHost) {
+    tasks.matching { it.name.startsWith('configureCMake') }.configureEach {
+        dependsOn generateAidlHeaders
+        dependsOn ensureX11Submodules
+    }
+
+    // The release variant reuses the native libraries built for debug (they are built with RelWithDebInfo anyway).
+    android.sourceSets.release.jniLibs.srcDir layout.buildDirectory.dir('intermediates/merged_native_libs/debug/mergeDebugNativeLibs/out/lib').get().asFile
+    tasks.matching { it.name ==~ /(configure|build)CMakeRelWithDebInfo.*/ }.configureEach { enabled = false }
+    tasks.matching { it.name == 'mergeReleaseJniLibFolders' }.configureEach { dependsOn 'mergeDebugNativeLibs' }
+} else {
+    tasks.register("ensureTermuxNativeTools") {
+        doLast {
+            rootProject.ext.ensureTermuxHostPackages([
+                git     : "git",
+                python3 : "python",
+                bison   : "bison",
+                patch   : "patch",
+                cmake   : "cmake",
+                make    : "make",
+                ninja   : "ninja",
+                clang   : "clang",
+                "ld.lld": "lld"
+            ])
+        }
+    }
+    ensureX11Submodules.configure {
+        dependsOn "ensureTermuxNativeTools"
+    }
+
+    tasks.register("buildArm64NativeLorie") {
+        dependsOn generateAidlHeaders
+        dependsOn ensureX11Submodules
+        dependsOn "ensureTermuxNativeTools"
+
+        def srcDir = file("src/main/cpp")
+        def cmakeBuildDir = layout.buildDirectory.dir("arm64-cmake/arm64-v8a").get().asFile
+        def outSo = layout.buildDirectory.file("generated/arm64JniLibs/arm64-v8a/libXlorie.so").get().asFile
+        outputs.file(outSo)
+
+        doLast {
+            def cacheFile = new File(cmakeBuildDir, "CMakeCache.txt")
+            if (cacheFile.exists() && !cacheFile.text.contains("--gc-sections")) {
+                logger.lifecycle("[ARM64 Native] Cleaning stale CMake build dir without --gc-sections")
+                cmakeBuildDir.deleteDir()
+            }
+            cmakeBuildDir.mkdirs()
+            outSo.parentFile.mkdirs()
+
+            def cmakeBin = rootProject.ext.findTermuxTool("cmake")
+            def makeBin = rootProject.ext.findTermuxTool("make")
+            def ninjaBin = rootProject.ext.findTermuxTool("ninja", false)
+            def sysroot = rootProject.ext.resolveNdkSysroot(project)
+            def runtimeLibDirs = rootProject.ext.resolveNdkRuntimeLibDirs(project).join(";")
+            def toolchainFile = new File(rootDir, "scripts/termux-arm64-android.toolchain.cmake")
+            def jobs = Math.max(1, Runtime.runtime.availableProcessors())
+
+            def configureCmd = [
+                cmakeBin,
+                "-S", srcDir.absolutePath,
+                "-B", cmakeBuildDir.absolutePath,
+                "-DCMAKE_TOOLCHAIN_FILE=${toolchainFile.absolutePath}",
+                "-DTERMUX_NDK_SYSROOT=${sysroot.absolutePath}",
+                "-DTERMUX_NDK_RUNTIME_LIB_DIRS=${runtimeLibDirs}",
+                "-DLOADER=${rootDir}/shell-loader/src/main/c/loader.cpp",
+                "-DAIDL_HEADERS=${aidlHeaders.absolutePath}",
+                "-DAPPLICATION_ID=${hostApplicationId}",
+                "-DCMAKE_BUILD_TYPE=RelWithDebInfo"
+            ]
+            if (ninjaBin != null) {
+                configureCmd += ["-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=${ninjaBin}"]
+            } else {
+                configureCmd += ["-G", "Unix Makefiles", "-DCMAKE_MAKE_PROGRAM=${makeBin}"]
+            }
+
+            logger.lifecycle("[ARM64 Native] Configuring :lorie CMake in ${cmakeBuildDir}")
+            rootProject.ext.execChecked(configureCmd, projectDir)
+
+            logger.lifecycle("[ARM64 Native] Building libXlorie.so with ${jobs} parallel job(s)")
+            rootProject.ext.execChecked([
+                cmakeBin, "--build", cmakeBuildDir.absolutePath,
+                "--target", "Xlorie",
+                "--parallel", jobs.toString()
+            ], projectDir)
+
+            def builtSo = new File(cmakeBuildDir, "libXlorie.so")
+            if (!builtSo.exists()) {
+                throw new GradleException("Expected built shared library not found at ${builtSo.absolutePath}")
+            }
+            builtSo.withInputStream { ins ->
+                outSo.withOutputStream { outs -> outs << ins }
+            }
+            logger.lifecycle("[ARM64 Native] Packaged ${outSo.name} (${outSo.length()} bytes) -> ${outSo}")
+        }
+    }
+
+    tasks.matching { it.name in ["mergeDebugJniLibFolders", "mergeReleaseJniLibFolders", "mergeDebugNativeLibs", "mergeReleaseNativeLibs"] }.configureEach {
+        dependsOn "buildArm64NativeLorie"
+    }
+}

@@ -1,0 +1,385 @@
+// Helper for building Android arm64-v8a native libraries natively on ARM64 Linux (Termux).
+// On x86_64 hosts (CI / desktop Linux / macOS / Windows), isArm64LinuxHost is false and
+// standard AGP externalNativeBuild (ndkBuild / cmake) is used unchanged.
+
+ext.isArm64LinuxHost = {
+    def osName = (System.getProperty("os.name") ?: "").toLowerCase(Locale.ROOT)
+    def osArch = (System.getProperty("os.arch") ?: "").toLowerCase(Locale.ROOT)
+    return osName.contains("linux") && (osArch.contains("aarch64") || osArch.contains("arm64"))
+}()
+
+ext.findTermuxTool = { String name, boolean required = true ->
+    def candidates = [
+        new File("/data/data/com.termux/files/usr/bin", name),
+        new File("/usr/bin", name),
+        new File("/bin", name)
+    ]
+    def envPath = System.getenv("PATH") ?: ""
+    envPath.split(File.pathSeparator).each { dir ->
+        if (dir) candidates << new File(dir, name)
+    }
+    def found = candidates.find { it.exists() && it.canExecute() }
+    if (found != null) return found.absolutePath
+    if (required) {
+        throw new GradleException("Required native build tool '${name}' not found in Termux/PATH.")
+    }
+    return null
+}
+
+ext.resolveAndroidSdkDir = { Project proj ->
+    def localPropsFile = new File(proj.rootDir, "local.properties")
+    if (localPropsFile.exists()) {
+        def props = new Properties()
+        localPropsFile.withInputStream { props.load(it) }
+        def sdkProp = props.getProperty("sdk.dir")
+        if (sdkProp && new File(sdkProp).isDirectory()) return new File(sdkProp)
+    }
+    for (envKey in ["ANDROID_SDK_ROOT", "ANDROID_HOME"]) {
+        def v = System.getenv(envKey)
+        if (v && new File(v).isDirectory()) return new File(v)
+    }
+    def termuxSdk = new File("/data/data/com.termux/files/home/android-sdk")
+    if (termuxSdk.isDirectory()) return termuxSdk
+    return null
+}
+
+ext.resolveNdkDir = { Project proj ->
+    def ndkVer = proj.hasProperty("ndkVersion") ? proj.property("ndkVersion").toString() : "29.0.14206865"
+    try {
+        if (proj.hasProperty("android") && proj.android.hasProperty("ndkDirectory")) {
+            def d = proj.android.ndkDirectory
+            if (d != null && d.isDirectory()) return d
+        }
+    } catch (Exception ignored) {}
+
+    def sdkDir = rootProject.ext.resolveAndroidSdkDir(proj)
+    if (sdkDir != null) {
+        def ndkDir = new File(sdkDir, "ndk/${ndkVer}")
+        if (ndkDir.isDirectory()) return ndkDir
+    }
+    return null
+}
+
+ext.resolveNdkSysroot = { Project proj ->
+    def ndkVer = proj.hasProperty("ndkVersion") ? proj.property("ndkVersion").toString() : "29.0.14206865"
+    def candidates = []
+    def ndkDir = rootProject.ext.resolveNdkDir(proj)
+    if (ndkDir != null) {
+        candidates << new File(ndkDir, "toolchains/llvm/prebuilt/linux-aarch64/sysroot")
+        candidates << new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/sysroot")
+    }
+    candidates << new File("/data/data/com.termux/files/usr")
+
+    def found = candidates.find {
+        new File(it, "usr/include/jni.h").exists() &&
+        new File(it, "usr/lib/aarch64-linux-android/24").isDirectory()
+    }
+    if (found == null) {
+        found = candidates.find { new File(it, "usr/include/jni.h").exists() || new File(it, "include/jni.h").exists() }
+    }
+    if (found == null) {
+        found = candidates.find { new File(it, "usr/include").isDirectory() }
+    }
+    if (found == null) {
+        throw new GradleException("Could not locate Android NDK sysroot (checked NDK ${ndkVer} and Termux prefix).")
+    }
+    return found
+}
+
+// Finds NDK Clang resource lib directories containing libunwind.a and libclang_rt.builtins-aarch64-android.a
+ext.resolveNdkRuntimeLibDirs = { Project proj ->
+    def dirs = new LinkedHashSet<String>()
+    def ndkDir = rootProject.ext.resolveNdkDir(proj)
+    def clangRoots = []
+    if (ndkDir != null) {
+        clangRoots << new File(ndkDir, "toolchains/llvm/prebuilt/linux-aarch64/lib/clang")
+        clangRoots << new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/lib/clang")
+        clangRoots << new File(ndkDir, "toolchains/llvm/prebuilt/linux-aarch64/lib64/clang")
+        clangRoots << new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/lib64/clang")
+    }
+    clangRoots << new File("/data/data/com.termux/files/usr/lib/clang")
+
+    def hasUnwind = false
+    clangRoots.each { root ->
+        if (!root.isDirectory()) return
+        def verDirs = (root.listFiles() ?: [] as File[]).findAll { it.isDirectory() }.sort { it.name }.reverse()
+        verDirs.each { verDir ->
+            def subCandidates = [
+                new File(verDir, "lib/linux/aarch64"),
+                new File(verDir, "lib/linux")
+            ]
+            subCandidates.each { sub ->
+                if (sub.isDirectory()) {
+                    if (new File(sub, "libunwind.a").exists()) {
+                        dirs.add(sub.absolutePath)
+                        hasUnwind = true
+                    } else if (new File(sub, "libclang_rt.builtins-aarch64-android.a").exists()) {
+                        dirs.add(sub.absolutePath)
+                    }
+                }
+            }
+        }
+    }
+
+    if (!hasUnwind) {
+        def termuxLib = new File("/data/data/com.termux/files/usr/lib")
+        if (new File(termuxLib, "libunwind.a").exists()) {
+            dirs.add(termuxLib.absolutePath)
+        }
+    }
+
+    return dirs.toList()
+}
+
+ext.execChecked = { List cmd, File workDir, Map extraEnv = [:] ->
+    // Coerce Groovy GString elements to plain java.lang.String for ProcessBuilder.start()
+    List<String> strCmd = cmd.collect { it.toString() }
+    def pb = new ProcessBuilder(strCmd)
+    pb.directory(workDir)
+    pb.redirectErrorStream(true)
+    if (extraEnv) {
+        extraEnv.each { k, v ->
+            pb.environment().put(k.toString(), v.toString())
+        }
+    }
+    def proc = pb.start()
+    try { proc.outputStream.close() } catch (Exception ignored) {}
+    def output = new StringBuilder()
+    proc.inputStream.withReader { reader ->
+        String line
+        while ((line = reader.readLine()) != null) {
+            output.append(line).append('\n')
+            println line
+        }
+    }
+    int code = proc.waitFor()
+    if (code != 0) {
+        throw new GradleException("Native command failed (exit ${code}): ${strCmd.join(' ')}\n${output}")
+    }
+}
+
+ext.arm64AptLock = new Object()
+
+ext.ensureTermuxHostPackages = { Map<String, String> toolToPkg ->
+    synchronized (rootProject.ext.arm64AptLock) {
+        def missingPkgs = []
+        def missingTools = []
+        toolToPkg.each { tool, pkgName ->
+            if (rootProject.ext.findTermuxTool(tool, false) == null) {
+                missingTools << tool
+                if (!missingPkgs.contains(pkgName)) missingPkgs << pkgName
+            }
+        }
+        if (missingTools.isEmpty()) return
+
+        def installPkgs = missingPkgs.contains("libc++") ? missingPkgs : (["libc++"] + missingPkgs)
+        println "[ARM64 Native] Installing missing Termux host packages required for native build: ${installPkgs.join(' ')}"
+        def env = [
+            DEBIAN_FRONTEND           : "noninteractive",
+            DEBCONF_NONINTERACTIVE_SEEN: "true",
+            APT_LISTCHANGES_FRONTEND  : "none"
+        ]
+        def dpkgNonInteractive = [
+            "-o", 'Dpkg::Options::=--force-confdef',
+            "-o", 'Dpkg::Options::=--force-confold',
+            "-o", 'APT::Get::Assume-Yes=true'
+        ]
+        def dpkgBin = rootProject.ext.findTermuxTool("dpkg", false)
+        if (dpkgBin != null) {
+            try {
+                rootProject.ext.execChecked([dpkgBin, "--configure", "-a", "--force-confdef", "--force-confold"], rootProject.rootDir, env)
+            } catch (Exception ignored) {}
+        }
+
+        def aptGetBin = rootProject.ext.findTermuxTool("apt-get", false)
+        def pkgBin = rootProject.ext.findTermuxTool("pkg", false)
+        def lastErr = null
+
+        def allInstalled = {
+            return toolToPkg.keySet().every { rootProject.ext.findTermuxTool(it, false) != null }
+        }
+
+        // Attempt 1: Try apt-get directly with cached index (skips rate-limited mirror refresh if already cached)
+        if (aptGetBin != null && !allInstalled()) {
+            try {
+                println "[ARM64 Native] Attempting non-interactive apt-get install using existing package lists..."
+                rootProject.ext.execChecked([aptGetBin, "install", "-y", "--no-install-recommends"] + dpkgNonInteractive + installPkgs, rootProject.rootDir, env)
+            } catch (Exception e) {
+                lastErr = e
+                println "[ARM64 Native] Direct apt-get install did not complete; retrying via official Termux mirrors..."
+            }
+        }
+
+        // Attempt 2: Use isolated temporary sources.list against official Termux mirrors (avoids 429 on broken/default mirror)
+        if (aptGetBin != null && !allInstalled()) {
+            def mirrors = [
+                "https://packages-cf.termux.dev/apt/termux-main",
+                "https://mirror.twds.com.tw/termux/termux-main",
+                "https://mirror.accum.se/mirror/termux.dev/termux-main",
+                "https://packages.termux.dev/apt/termux-main"
+            ]
+            def tmpBase = new File("/data/data/com.termux/files/usr/tmp")
+            if (!tmpBase.isDirectory()) tmpBase = new File(System.getProperty("java.io.tmpdir"))
+            def tmpSources = new File(tmpBase, "termux-merged-apt-sources.list")
+            def tmpListsDir = new File(tmpBase, "termux-merged-apt-lists")
+            new File(tmpListsDir, "partial").mkdirs()
+
+            for (String mirrorUrl : mirrors) {
+                if (allInstalled()) break
+                try {
+                    tmpSources.text = "deb ${mirrorUrl} stable main\n"
+                    def aptOpts = [
+                        "-o", "Dir::Etc::sourcelist=${tmpSources.absolutePath}",
+                        "-o", "Dir::Etc::sourceparts=-",
+                        "-o", "Dir::State::lists=${tmpListsDir.absolutePath}",
+                        "-o", "Acquire::Retries=2",
+                        "-o", "Acquire::http::Timeout=20",
+                        "-o", "Acquire::https::Timeout=20"
+                    ]
+                    println "[ARM64 Native] Trying official Termux mirror: ${mirrorUrl}"
+                    rootProject.ext.execChecked([aptGetBin] + aptOpts + ["update"], rootProject.rootDir, env)
+                    rootProject.ext.execChecked([aptGetBin] + aptOpts + dpkgNonInteractive + ["install", "-y", "--no-install-recommends"] + installPkgs, rootProject.rootDir, env)
+                } catch (Exception e) {
+                    lastErr = e
+                    println "[ARM64 Native] Mirror ${mirrorUrl} failed: ${e.message.tokenize('\n')[0]}"
+                }
+            }
+            tmpSources.delete()
+        }
+
+        // Attempt 3: Fallback to pkg if apt-get was unavailable
+        if (aptGetBin == null && pkgBin != null && !allInstalled()) {
+            try {
+                rootProject.ext.execChecked([pkgBin, "install", "-y"] + installPkgs, rootProject.rootDir, env)
+            } catch (Exception e) {
+                lastErr = e
+            }
+        }
+
+        def stillMissing = toolToPkg.keySet().findAll { rootProject.ext.findTermuxTool(it, false) == null }
+        if (!stillMissing.isEmpty()) {
+            def detail = lastErr != null ? " Last error: ${lastErr.message}" : ""
+            throw new GradleException("Missing required native build tools: ${stillMissing.join(', ')}.${detail}\nRun manually in Termux: apt-get update && apt-get install -y ${installPkgs.join(' ')}")
+        }
+    }
+}
+
+
+ext.isX86_64Elf = { File f ->
+    if (f == null || !f.isFile() || f.length() < 20) return false
+    try {
+        byte[] hdr = new byte[20]
+        f.withInputStream { ins ->
+            int n = ins.read(hdr)
+            if (n < 20) return false
+        }
+        // ELF magic 0x7F 'E' 'L' 'F' and little-endian e_machine == 62 (EM_X86_64)
+        boolean isElf = (hdr[0] == 0x7f && hdr[1] == 0x45 && hdr[2] == 0x4c && hdr[3] == 0x46)
+        int machine = (hdr[18] & 0xff) | ((hdr[19] & 0xff) << 8)
+        return isElf && machine == 62
+    } catch (Exception ignored) {
+        return false
+    }
+}
+
+ext.bridgeX86_64BinaryToNative = { File targetBin, String nativeBinPath, String shBin ->
+    if (targetBin == null || !targetBin.isFile() || nativeBinPath == null) return false
+    if (!rootProject.ext.isX86_64Elf(targetBin)) return false
+    def backup = new File(targetBin.parentFile, "${targetBin.name}.x86_64.bak")
+    try {
+        if (!backup.exists()) {
+            targetBin.renameTo(backup)
+        } else {
+            targetBin.delete()
+        }
+        targetBin.text = "#!${shBin}\nexec \"${nativeBinPath}\" \"\$@\"\n"
+        targetBin.setExecutable(true, false)
+        println "[ARM64 Native] Bridged x86_64 ${targetBin.name} -> ${nativeBinPath}"
+        return true
+    } catch (Exception e) {
+        println "[ARM64 Native] Could not bridge ${targetBin.name}: ${e.message}"
+        return false
+    }
+}
+
+ext.bridgeArm64NdkStripTool = { Project proj ->
+    if (!rootProject.ext.isArm64LinuxHost) return true
+    def shBin = rootProject.ext.findTermuxTool("sh", false) ?: "/data/data/com.termux/files/usr/bin/sh"
+    def sdkDir = rootProject.ext.resolveAndroidSdkDir(proj)
+    def ndkDir = rootProject.ext.resolveNdkDir(proj)
+
+    // 1. Bridge x86_64 Android SDK CMake / Ninja binaries to native Termux ARM64 tools
+    if (sdkDir != null) {
+        def cmakeRoot = new File(sdkDir, "cmake")
+        if (cmakeRoot.isDirectory()) {
+            def cmakeToolMap = [
+                cmake: rootProject.ext.findTermuxTool("cmake", false),
+                ninja: rootProject.ext.findTermuxTool("ninja", false),
+                ctest: rootProject.ext.findTermuxTool("ctest", false),
+                cpack: rootProject.ext.findTermuxTool("cpack", false)
+            ]
+            (cmakeRoot.listFiles() ?: [] as File[]).each { verDir ->
+                def binDir = new File(verDir, "bin")
+                if (!binDir.isDirectory()) return
+                cmakeToolMap.each { name, nativePath ->
+                    if (nativePath != null) {
+                        rootProject.ext.bridgeX86_64BinaryToNative(new File(binDir, name), nativePath, shBin)
+                    }
+                }
+            }
+        }
+    }
+
+    if (ndkDir == null || !ndkDir.isDirectory()) return false
+    def ndkBinDir = new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/bin")
+    if (!ndkBinDir.isDirectory()) return true
+
+    def nativeStrip = rootProject.ext.findTermuxTool("llvm-strip", false)
+        ?: rootProject.ext.findTermuxTool("strip", false)
+    def nativeObjcopy = rootProject.ext.findTermuxTool("llvm-objcopy", false)
+        ?: rootProject.ext.findTermuxTool("objcopy", false)
+    if (nativeStrip == null || nativeObjcopy == null) {
+        try {
+            rootProject.ext.ensureTermuxHostPackages(["llvm-strip": "llvm", "llvm-objcopy": "llvm"])
+            nativeStrip = rootProject.ext.findTermuxTool("llvm-strip", false) ?: nativeStrip
+            nativeObjcopy = rootProject.ext.findTermuxTool("llvm-objcopy", false) ?: nativeObjcopy
+        } catch (Exception ignored) {}
+    }
+
+    // 2. Bridge x86_64 NDK LLVM binutils (llvm-strip, llvm-objcopy, etc.) used by Debug & Release builds
+    def ndkToolMap = [
+        "llvm-strip"  : nativeStrip,
+        "llvm-objcopy": nativeObjcopy,
+        "llvm-ar"     : rootProject.ext.findTermuxTool("llvm-ar", false),
+        "llvm-ranlib" : rootProject.ext.findTermuxTool("llvm-ranlib", false),
+        "llvm-nm"     : rootProject.ext.findTermuxTool("llvm-nm", false),
+        "llvm-readelf": rootProject.ext.findTermuxTool("llvm-readelf", false),
+        "llvm-objdump": rootProject.ext.findTermuxTool("llvm-objdump", false)
+    ]
+    ndkToolMap.each { name, nativePath ->
+        if (nativePath != null) {
+            rootProject.ext.bridgeX86_64BinaryToNative(new File(ndkBinDir, name), nativePath, shBin)
+        }
+    }
+
+    def stripBin = new File(ndkBinDir, "llvm-strip")
+    def objcopyBin = new File(ndkBinDir, "llvm-objcopy")
+    boolean stripOk = !stripBin.isFile() || !rootProject.ext.isX86_64Elf(stripBin)
+    boolean objcopyOk = !objcopyBin.isFile() || !rootProject.ext.isX86_64Elf(objcopyBin)
+    return stripOk && objcopyOk
+}
+
+if (rootProject.ext.isArm64LinuxHost) {
+    allprojects { subproj ->
+        subproj.afterEvaluate {
+            if (subproj.hasProperty("android")) {
+                boolean bridged = rootProject.ext.bridgeArm64NdkStripTool(subproj)
+                if (!bridged) {
+                    try {
+                        subproj.android.packagingOptions.jniLibs.keepDebugSymbols.add("**/*.so")
+                    } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+ext.termuxX11VersionName = {
+    def commit = ""
+    try {
+        commit = 'git rev-parse --verify --short HEAD'.execute().text.trim()
+    } catch (Exception ignored) {
+        commit = ""
+    }
+    def version = "1.03.01"
+    "${version}-${commit.length() <= 1 ? "nongit" : commit}-${(new Date()).format("dd.MM.yy")}"
+}()
+
+// Single source of truth for the NDK version.
+ext.termuxX11NdkVersion = project.hasProperty("ndkVersion") ? project.properties.ndkVersion : "29.0.14206865"
