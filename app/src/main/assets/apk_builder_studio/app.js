@@ -2785,16 +2785,26 @@ async function commitAndPushToGithub() {
         const warns = (jr.warnings || []).length
           ? `<div class="muted mt-8" style="color:var(--amber)">⚠ ${jr.warnings.map(w => esc(w)).join("<br/>")}</div>`
           : "";
+        const transportLabel = jr.transport === "native_git_packfile" ? "⚡ Native Git Packfile" : "⚡ Fast Parallel REST";
+        const elapsedSec = jr.elapsed_ms ? ((jr.elapsed_ms / 1000).toFixed(1) + "s") : "";
+        const skipped = Number(jr.files_skipped_unchanged || 0);
+        const skippedNote = skipped > 0 ? ` · ${skipped.toLocaleString()} unchanged skipped` : "";
+        const titleText = jr.already_up_to_date
+          ? `✅ Already Up to Date on ${esc(jr.repo_full_name)} (${esc(jr.branch)})`
+          : `✅ Committed &amp; Pushed to ${esc(jr.repo_full_name)} (${esc(jr.branch)})`;
         resBox.innerHTML = `
           <div class="banner">
             <div class="card-head" style="margin-bottom:4px">
-              <strong>✅ Committed &amp; Pushed to ${esc(jr.repo_full_name)} (${esc(jr.branch)})</strong>
-              <a class="btn btn-primary btn-xs" href="${esc(jr.commit_url)}" target="_blank" rel="noopener">View Commit on GitHub ↗</a>
+              <strong>${titleText}</strong>
+              <div class="toolbar-row">
+                <span class="pill pill-green">${transportLabel}${elapsedSec ? (" · " + elapsedSec) : ""}</span>
+                <a class="btn btn-primary btn-xs" href="${esc(jr.commit_url)}" target="_blank" rel="noopener">View Commit on GitHub ↗</a>
+              </div>
             </div>
-            <div class="muted mono">SHA: ${esc(jr.commit_sha)} · ${Number(jr.files_committed || 0).toLocaleString()} file(s) · ${fmtBytes(jr.total_bytes || 0)}</div>
+            <div class="muted mono">SHA: ${esc(jr.commit_sha)} · ${Number(jr.files_committed || 0).toLocaleString()} changed${skippedNote} · ${fmtBytes(jr.total_bytes || 0)}</div>
             ${warns}
           </div>`;
-        toast("Pushed commit " + (jr.short_sha || "") + " to GitHub!");
+        toast(jr.already_up_to_date ? "Already up to date with GitHub!" : ("Pushed commit " + (jr.short_sha || "") + " in " + (elapsedSec || "seconds") + "!"));
         await syncUnifiedGithubState({ project_id: pid, auto_detect: false });
       } else {
         resBox.innerHTML = `

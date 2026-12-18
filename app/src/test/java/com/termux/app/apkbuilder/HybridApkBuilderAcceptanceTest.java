@@ -799,7 +799,9 @@ public class HybridApkBuilderAcceptanceTest {
         assertTrue(pushRes.getBoolean("ok"));
         assertTrue("Expected >415 files committed with no cap", pushRes.getInt("files_committed") > 415);
         assertTrue("Expected multi-batch tree creation (>1 batch for >400 files)", treeCreations.get() >= 2);
-        assertEquals(pushRes.getInt("files_committed"), blobUploads.get());
+        assertEquals(pushRes.getInt("files_committed"),
+            pushRes.getInt("files_inlined") + pushRes.getInt("files_blob_uploaded"));
+        assertTrue("Expected UTF-8 Kotlin files to be inlined directly into Git trees", pushRes.getInt("files_inlined") >= 415);
         assertTrue(pushRes.getString("commit_url").startsWith("https://github.com/alice_dev/android-app/commit/"));
 
         // 8. Commit history displays the pushed commit
@@ -911,5 +913,162 @@ public class HybridApkBuilderAcceptanceTest {
         assertEquals("github_repo_match", synced.getJSONObject("detected").getString("source"));
         assertEquals(1, synced.getJSONArray("repositories").length());
         assertEquals(1, synced.getJSONArray("commits").length());
+    }
+
+    @Test
+    public void test20_hybridFastPushNativeGitSha1DiffAndParallelRest() throws Exception {
+        // 1. Official Git Blob SHA-1 vector: "hello world\n" -> 3b18e512dba79e4c8300dd08aeb37f8e728b8dad
+        File vecFile = new File(mTempRoot, "hello.txt");
+        ProjectManagerAndScaffolder.writeText(vecFile, "hello world\n");
+        assertEquals("3b18e512dba79e4c8300dd08aeb37f8e728b8dad", GitHubIntegrationManager.computeGitBlobSha1(vecFile));
+
+        // 2. Setup project with text files + binary files (containing NUL bytes -> parallel blob upload)
+        JSONObject proj = mProjects.createProject("user_fast", "FastPushApp", "com.test.fast", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+        File textA = new File(projDir, "src/Same.kt");
+        File textB = new File(projDir, "src/Changed.kt");
+        ProjectManagerAndScaffolder.writeText(textA, "val unchanged = true\n");
+        ProjectManagerAndScaffolder.writeText(textB, "val version = 2\n");
+        byte[] binBytes = new byte[]{0x00, 0x01, 0x02, (byte) 0xFF, 0x10, 0x20};
+        for (int i = 0; i < 6; i++) {
+            File bin = new File(projDir, "assets/bin_" + i + ".dat");
+            bin.getParentFile().mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(bin)) { fos.write(binBytes); }
+        }
+
+        final String shaSame = GitHubIntegrationManager.computeGitBlobSha1(textA);
+        final String shaBin = GitHubIntegrationManager.computeGitBlobSha1(new File(projDir, "assets/bin_0.dat"));
+        final String tok = "ghp_FastPushTestToken_1234567890";
+        final AtomicInteger blobUploads = new AtomicInteger(0);
+        final AtomicInteger treeCalls = new AtomicInteger(0);
+        final AtomicBoolean remoteHasAllMatching = new AtomicBoolean(false);
+
+        GitHubIntegrationManager.GitHubHttpClient mockFastHttp = new GitHubIntegrationManager.GitHubHttpClient() {
+            @NonNull
+            @Override
+            public GitHubIntegrationManager.HttpResponse request(@NonNull String method, @NonNull String apiPath,
+                                                                 @NonNull String token, String jsonBody) {
+                Map<String, String> hdrs = new java.util.HashMap<>();
+                if ("GET".equals(method) && apiPath.equals("/repos/fast_dev/repo/git/ref/heads/main")) {
+                    return new GitHubIntegrationManager.HttpResponse(200,
+                        "{\"object\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}", hdrs);
+                }
+                if ("GET".equals(method) && apiPath.startsWith("/repos/fast_dev/repo/git/commits/")) {
+                    return new GitHubIntegrationManager.HttpResponse(200,
+                        "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"tree\":{\"sha\":\"tttttttttttttttttttttttttttttttttttttttt\"}}", hdrs);
+                }
+                if ("GET".equals(method) && apiPath.startsWith("/repos/fast_dev/repo/git/trees/tttttttttttttttttttttttttttttttttttttttt")) {
+                    try {
+                        org.json.JSONArray arr = new org.json.JSONArray();
+                        arr.put(new JSONObject().put("path", "src/Same.kt").put("type", "blob").put("mode", "100644").put("sha", shaSame));
+                        if (remoteHasAllMatching.get()) {
+                            arr.put(new JSONObject().put("path", "src/Changed.kt").put("type", "blob").put("mode", "100644")
+                                .put("sha", GitHubIntegrationManager.computeGitBlobSha1(textB)));
+                            for (int i = 0; i < 6; i++) {
+                                arr.put(new JSONObject().put("path", "assets/bin_" + i + ".dat").put("type", "blob").put("mode", "100644").put("sha", shaBin));
+                            }
+                        }
+                        return new GitHubIntegrationManager.HttpResponse(200,
+                            new JSONObject().put("truncated", false).put("tree", arr).toString(), hdrs);
+                    } catch (Exception ignored) {}
+                }
+                if ("POST".equals(method) && apiPath.equals("/repos/fast_dev/repo/git/trees")) {
+                    treeCalls.incrementAndGet();
+                    return new GitHubIntegrationManager.HttpResponse(201, "{\"sha\":\"dddddddddddddddddddddddddddddddddddddddd\"}", hdrs);
+                }
+                if ("POST".equals(method) && apiPath.equals("/repos/fast_dev/repo/git/commits")) {
+                    return new GitHubIntegrationManager.HttpResponse(201, "{\"sha\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}", hdrs);
+                }
+                if ("PATCH".equals(method) && apiPath.equals("/repos/fast_dev/repo/git/refs/heads/main")) {
+                    return new GitHubIntegrationManager.HttpResponse(200, "{\"ref\":\"refs/heads/main\"}", hdrs);
+                }
+                return new GitHubIntegrationManager.HttpResponse(404, "{\"message\":\"Not Found\"}", hdrs);
+            }
+
+            @NonNull
+            @Override
+            public GitHubIntegrationManager.HttpResponse uploadFileBlob(@NonNull String owner, @NonNull String repo,
+                                                                        @NonNull String token, @NonNull File file) {
+                int c = blobUploads.incrementAndGet();
+                return new GitHubIntegrationManager.HttpResponse(201,
+                    "{\"sha\":\"cccccccccccccccccccccccccccccccc" + String.format(java.util.Locale.US, "%08d", c) + "\"}",
+                    new java.util.HashMap<>());
+            }
+        };
+
+        // 3. Test Smart Parallel REST: skips unchanged src/Same.kt, inlines src/Changed.kt, uploads 6 binaries in parallel
+        GitHubIntegrationManager ghRest = new GitHubIntegrationManager(mCtx, mDb, mProjects, mKeysRoot, mockFastHttp, null);
+        ghRest.saveConfig("user_fast", new JSONObject()
+            .put("access_token", tok)
+            .put("repo_owner", "fast_dev")
+            .put("repo_name", "repo")
+            .put("branch", "main")
+            .put("auto_detect", false));
+
+        org.json.JSONArray selected = new org.json.JSONArray()
+            .put("src/Same.kt").put("src/Changed.kt")
+            .put("assets/bin_0.dat").put("assets/bin_1.dat").put("assets/bin_2.dat")
+            .put("assets/bin_3.dat").put("assets/bin_4.dat").put("assets/bin_5.dat");
+
+        JSONObject r1 = ghRest.commitAndPushSynchronously("user_fast", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("files", selected)
+            .put("commit_message", "Fast REST push"));
+        assertTrue(r1.getBoolean("ok"));
+        assertEquals("rest_fast_parallel", r1.getString("transport"));
+        assertEquals(1, r1.getInt("files_skipped_unchanged"));
+        assertEquals(1, r1.getInt("files_inlined"));
+        assertEquals(6, r1.getInt("files_blob_uploaded"));
+        assertEquals(6, blobUploads.get());
+        assertEquals(7, r1.getInt("files_committed"));
+        assertEquals(1, treeCalls.get());
+
+        // 4. When 100% of files already match remote SHA-1, return already_up_to_date with 0 extra uploads!
+        remoteHasAllMatching.set(true);
+        JSONObject r2 = ghRest.commitAndPushSynchronously("user_fast", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("files", selected)
+            .put("commit_message", "No-op push"));
+        assertTrue(r2.getBoolean("ok"));
+        assertTrue(r2.getBoolean("already_up_to_date"));
+        assertEquals(8, r2.getInt("files_skipped_unchanged"));
+        assertEquals(0, r2.getInt("files_committed"));
+        assertEquals(6, blobUploads.get()); // unchanged count from previous run
+
+        // 5. Native Git Packfile Runner takes priority when available
+        final AtomicBoolean nativeInvoked = new AtomicBoolean(false);
+        GitHubIntegrationManager.NativeGitPushRunner mockNative = new GitHubIntegrationManager.NativeGitPushRunner() {
+            @Override
+            public boolean isAvailable() { return true; }
+
+            @NonNull
+            @Override
+            public JSONObject pushPackfile(@NonNull GitHubIntegrationManager.NativeGitPushRequest req,
+                                           @NonNull GitHubIntegrationManager.PushProgressCallback progress) throws Exception {
+                nativeInvoked.set(true);
+                return new JSONObject()
+                    .put("ok", true)
+                    .put("commit_sha", "ffffffffffffffffffffffffffffffffffffffff")
+                    .put("short_sha", "fffffff")
+                    .put("commit_url", "https://github.com/fast_dev/repo/commit/ffffffffffffffffffffffffffffffffffffffff")
+                    .put("branch", req.branch)
+                    .put("repo_owner", req.repoOwner)
+                    .put("repo_name", req.repoName)
+                    .put("repo_full_name", req.repoOwner + "/" + req.repoName)
+                    .put("files_committed", req.stagedFiles.size())
+                    .put("files_skipped_unchanged", 0)
+                    .put("total_bytes", req.totalBytes)
+                    .put("already_up_to_date", false);
+            }
+        };
+        GitHubIntegrationManager ghNative = new GitHubIntegrationManager(mCtx, mDb, mProjects, mKeysRoot, mockFastHttp, mockNative);
+        JSONObject r3 = ghNative.commitAndPushSynchronously("user_fast", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("files", selected)
+            .put("commit_message", "Native packfile push"));
+        assertTrue(nativeInvoked.get());
+        assertTrue(r3.getBoolean("ok"));
+        assertEquals("native_git_packfile", r3.getString("transport"));
+        assertEquals("ffffffffffffffffffffffffffffffffffffffff", r3.getString("commit_sha"));
     }
 }

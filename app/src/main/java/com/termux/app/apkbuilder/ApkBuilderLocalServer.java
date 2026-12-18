@@ -128,7 +128,8 @@ public final class ApkBuilderLocalServer {
         this.mAiEngine = new AiAppAssistantEngine(mProjects, mCache);
         this.mGitHub = new GitHubIntegrationManager(context, mDb, mProjects,
             new File(context.getFilesDir(), "apkbuilder_private_keys"),
-            new GitHubIntegrationManager.DefaultGitHubHttpClient());
+            new GitHubIntegrationManager.DefaultGitHubHttpClient(),
+            new GitHubIntegrationManager.DefaultNativeTermuxGitRunner(context));
         applySavedSettings();
     }
 
