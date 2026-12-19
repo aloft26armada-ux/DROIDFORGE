@@ -22,13 +22,16 @@ import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -169,6 +172,13 @@ public final class ApkBuildOrchestrator {
     @NonNull
     public JSONObject startBuildAsync(@NonNull String ownerId, @NonNull String projectId,
                                       @NonNull String buildType, @NonNull String outputFormat) throws Exception {
+        return startBuildAsync(ownerId, projectId, buildType, outputFormat, null);
+    }
+
+    @NonNull
+    public JSONObject startBuildAsync(@NonNull String ownerId, @NonNull String projectId,
+                                      @NonNull String buildType, @NonNull String outputFormat,
+                                      @Nullable JSONObject buildOptions) throws Exception {
         JSONObject project = mDb.getProject(projectId, ownerId);
         if (project == null) throw new IllegalArgumentException("Project not found: " + projectId);
 
@@ -183,7 +193,7 @@ public final class ApkBuildOrchestrator {
         mActiveJobs.put(jobId, ctrl);
 
         ApkBuildForegroundService.notifyBuildStarted(mContext, jobId, projName);
-        ctrl.future = mPrepExecutor.submit(() -> runFullBuildPipeline(ownerId, project, ctrl, cleanBuildType, cleanFormat, logFile));
+        ctrl.future = mPrepExecutor.submit(() -> runFullBuildPipeline(ownerId, project, ctrl, cleanBuildType, cleanFormat, logFile, buildOptions));
 
         JSONObject resp = new JSONObject();
         resp.put("ok", true);
@@ -196,6 +206,13 @@ public final class ApkBuildOrchestrator {
     @NonNull
     public JSONObject runBuildSynchronously(@NonNull String ownerId, @NonNull String projectId,
                                             @NonNull String buildType, @NonNull String outputFormat) throws Exception {
+        return runBuildSynchronously(ownerId, projectId, buildType, outputFormat, null);
+    }
+
+    @NonNull
+    public JSONObject runBuildSynchronously(@NonNull String ownerId, @NonNull String projectId,
+                                            @NonNull String buildType, @NonNull String outputFormat,
+                                            @Nullable JSONObject buildOptions) throws Exception {
         JSONObject project = mDb.getProject(projectId, ownerId);
         if (project == null) throw new IllegalArgumentException("Project not found: " + projectId);
 
@@ -207,7 +224,7 @@ public final class ApkBuildOrchestrator {
         mDb.createBuildJob(jobId, projectId, ownerId, cleanBuildType, cleanFormat, logFile.getAbsolutePath());
         ActiveJobControl ctrl = new ActiveJobControl(jobId, projectId, project.optString("name", projectId), cleanBuildType, cleanFormat);
         mActiveJobs.put(jobId, ctrl);
-        runFullBuildPipeline(ownerId, project, ctrl, cleanBuildType, cleanFormat, logFile);
+        runFullBuildPipeline(ownerId, project, ctrl, cleanBuildType, cleanFormat, logFile, buildOptions);
         JSONObject job = mDb.getBuildJob(jobId);
         return job != null ? job : new JSONObject().put("id", jobId).put("status", ctrl.currentState.name());
     }
@@ -229,6 +246,77 @@ public final class ApkBuildOrchestrator {
         }
         Collections.sort(out, (a, b) -> Long.compare(b.optLong("started_at", 0L), a.optLong("started_at", 0L)));
         return out;
+    }
+
+    @NonNull
+    public Set<String> getActiveBuildJobIds() {
+        Set<String> ids = new HashSet<>();
+        for (Map.Entry<String, ActiveJobControl> e : mActiveJobs.entrySet()) {
+            ActiveJobControl ctrl = e.getValue();
+            if (ctrl != null && !ctrl.currentState.isTerminal()) {
+                ids.add(e.getKey());
+            }
+        }
+        return ids;
+    }
+
+    public boolean deleteBuildLogFile(@Nullable String logPath) {
+        if (logPath == null || logPath.trim().isEmpty()) return false;
+        try {
+            File f = new File(logPath);
+            if (!f.exists()) return false;
+            String logsCanon = mLogsDir.getCanonicalPath();
+            String fileCanon = f.getCanonicalPath();
+            if (fileCanon.startsWith(logsCanon + File.separator)) {
+                return f.delete();
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    @NonNull
+    public JSONObject clearAllBuildHistoryAndArtifacts(@NonNull String ownerId,
+                                                       @NonNull ApkSigningAndAnalyzerManager signingManager) throws Exception {
+        Set<String> activeIds = getActiveBuildJobIds();
+        JSONObject artRes = signingManager.purgeAllArtifactsForOwner(ownerId, activeIds);
+        int deletedArtifacts = artRes.optInt("deleted_artifacts", 0);
+        long freedBytes = artRes.optLong("freed_bytes", 0L);
+
+        List<JSONObject> jobs = mDb.listBuildJobs(null, ownerId, 10000);
+        int deletedBuilds = 0;
+        int deletedLogs = 0;
+        int skippedActive = 0;
+
+        for (JSONObject job : jobs) {
+            String jobId = job.optString("id", "");
+            if (jobId.isEmpty()) continue;
+            if (activeIds.contains(jobId)) {
+                skippedActive++;
+                continue;
+            }
+            String logPath = job.optString("log_path", "");
+            if (!logPath.isEmpty()) {
+                File lf = new File(logPath);
+                long logSize = lf.isFile() ? lf.length() : 0L;
+                if (deleteBuildLogFile(logPath)) {
+                    deletedLogs++;
+                    freedBytes += logSize;
+                }
+            }
+            if (mDb.deleteBuildJob(jobId, ownerId)) {
+                deletedBuilds++;
+                mActiveJobs.remove(jobId);
+            }
+        }
+
+        return new JSONObject()
+            .put("ok", true)
+            .put("deleted_builds", deletedBuilds)
+            .put("deleted_artifacts", deletedArtifacts)
+            .put("deleted_logs", deletedLogs)
+            .put("skipped_active_builds", skippedActive)
+            .put("freed_bytes", freedBytes);
     }
 
     public boolean cancelBuild(@NonNull String buildJobId) {
@@ -398,7 +486,8 @@ public final class ApkBuildOrchestrator {
 
     private void runFullBuildPipeline(@NonNull String ownerId, @NonNull JSONObject project,
                                       @NonNull ActiveJobControl ctrl, @NonNull String buildType,
-                                      @NonNull String outputFormat, @NonNull File logFile) {
+                                      @NonNull String outputFormat, @NonNull File logFile,
+                                      @Nullable JSONObject buildOptions) {
         List<String> leasedIds = Collections.emptyList();
         PowerManager.WakeLock pipelineWakeLock = acquirePipelineWakeLock();
         final long[] lastNotifUpdateMs = new long[]{0L};
@@ -467,6 +556,22 @@ public final class ApkBuildOrchestrator {
             manifest.put("ready_to_build", prep.readyToBuild);
             manifest.put("download_required", prep.cacheMisses > 0);
             manifest.put("offline_mode_used", useOffline);
+
+            // Attach resolved build script execution config (explicit request overrides saved trusted config)
+            JSONObject savedScriptCfg = BuildScriptManager.loadConfig(projectDir);
+            String reqMode = buildOptions != null && buildOptions.has("build_mode")
+                ? BuildScriptManager.normalizeMode(buildOptions.optString("build_mode", "gradle"))
+                : BuildScriptManager.normalizeMode(savedScriptCfg.optString("mode", "gradle"));
+            String reqScript = buildOptions != null && !buildOptions.optString("script_path", "").trim().isEmpty()
+                ? buildOptions.optString("script_path", "").trim()
+                : savedScriptCfg.optString("selected_script", "").trim();
+            String reqArgs = buildOptions != null && buildOptions.has("script_args")
+                ? buildOptions.optString("script_args", "").trim()
+                : savedScriptCfg.optString("script_args", "").trim();
+            manifest.put("build_execution", new JSONObject()
+                .put("mode", reqMode)
+                .put("script_path", reqScript)
+                .put("script_args", reqArgs));
             mDb.updateBuildJobManifest(ctrl.buildJobId, manifestId, manifest.toString(),
                 prep.cacheHits, prep.cacheMisses, useOffline);
 
@@ -481,8 +586,15 @@ public final class ApkBuildOrchestrator {
 
             Future<File> compileFuture = mCompileQueue.submit(() -> {
                 checkCancelled(ctrl);
-                transitionState(ctrl, BuildPipelineState.COMPILING, "READY",
-                    "Executing Gradle " + buildType + " " + outputFormat.toUpperCase(Locale.US) + " build");
+                JSONObject execObj = manifest.optJSONObject("build_execution");
+                String execMode = execObj != null ? execObj.optString("mode", "gradle") : "gradle";
+                String execScript = execObj != null ? execObj.optString("script_path", "") : "";
+                String compileMsg = "script".equals(execMode) && !execScript.isEmpty()
+                    ? ("Executing project build script: " + execScript)
+                    : ("prebuild_gradle".equals(execMode) && !execScript.isEmpty()
+                        ? ("Running pre-build script " + execScript + " + Gradle " + buildType)
+                        : ("Executing Gradle " + buildType + " " + outputFormat.toUpperCase(Locale.US) + " build"));
+                transitionState(ctrl, BuildPipelineState.COMPILING, "READY", compileMsg);
                 return mCompilerBackend.compile(
                     ctrl.buildJobId, projectDir, buildType, outputFormat, manifest,
                     buildSharedCacheEnvironment(manifest), useOffline, ctrl.cancelFlag, sink);
@@ -782,15 +894,60 @@ public final class ApkBuildOrchestrator {
             if (sdkDir != null && !sdkDir.isEmpty()) {
                 ProjectManagerAndScaffolder.writeText(new File(projectDir, "local.properties"),
                     "sdk.dir=" + sdkDir.replace("\\", "\\\\") + "\n");
-                bridgeArm64NdkToolsIfNeeded(new File(sdkDir), logSink);
+                bridgeArm64NdkToolsIfNeeded(new File(sdkDir), buildEnv, logSink);
             }
 
-            GradleRunResult runRes = runGradleProcess(buildJobId, args, projectDir, buildEnv, cancelFlag, logSink);
+            // Enrich environment for custom build scripts with standardized studio variables
+            Map<String, String> effectiveEnv = new LinkedHashMap<>(buildEnv);
+            effectiveEnv.put("APKBUILDER_BUILD_TYPE", buildType);
+            effectiveEnv.put("APKBUILDER_OUTPUT_FORMAT", outputFormat);
+            effectiveEnv.put("APKBUILDER_PROJECT_DIR", projectDir.getAbsolutePath());
+            effectiveEnv.put("APKBUILDER_OFFLINE", String.valueOf(canUseGradleOffline));
+            if (termuxAapt2.isFile()) {
+                effectiveEnv.put("TERMUX_AAPT2", termuxAapt2.getAbsolutePath());
+            }
+
+            JSONObject execCfg = manifest.optJSONObject("build_execution");
+            String execMode = execCfg != null ? BuildScriptManager.normalizeMode(execCfg.optString("mode", "gradle")) : "gradle";
+            String execScriptPath = execCfg != null ? execCfg.optString("script_path", "").trim() : "";
+            String execScriptArgs = execCfg != null ? execCfg.optString("script_args", "").trim() : "";
+            File nativeBinDir = new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin");
+
+            // Custom Build Script Mode (Full Build Script OR Pre-Build Hook + Gradle)
+            if (("script".equals(execMode) || "prebuild_gradle".equals(execMode)) && !execScriptPath.isEmpty()) {
+                File trustedScript = BuildScriptManager.verifyTrustedScriptOrThrow(projectDir, execScriptPath);
+                BuildScriptManager.PreparedScriptCommand prepared = BuildScriptManager.prepareScriptCommand(
+                    projectDir, trustedScript, execScriptArgs, nativeBinDir);
+                try {
+                    logSink.log("SCRIPT", "Executing approved " + ("script".equals(execMode) ? "build script" : "pre-build hook")
+                        + ": " + execScriptPath + (execScriptArgs.isEmpty() ? "" : (" " + execScriptArgs)));
+                    GradleRunResult scriptRes = runGradleProcess(buildJobId, prepared.command, projectDir, effectiveEnv, cancelFlag, logSink);
+                    if (scriptRes.exitCode != 0) {
+                        throw new IOException("Build script '" + execScriptPath + "' failed with exit code " + scriptRes.exitCode
+                            + ". You can retry using Standard Gradle mode in Build Center.");
+                    }
+                    if ("script".equals(execMode)) {
+                        File harvested = BuildScriptManager.harvestBuiltArtifact(
+                            projectDir, outputFormat, compileStartMs, scriptRes.outputTail);
+                        if (harvested == null) {
+                            throw new IOException("Build script '" + execScriptPath + "' succeeded (exit 0) but no newly built ."
+                                + outputFormat + " artifact was found in the project. Print 'APK_OUTPUT=/path/to/app.apk' or use Pre-Build + Gradle mode.");
+                        }
+                        logSink.log("SCRIPT", "Harvested compiled artifact: " + harvested.getAbsolutePath());
+                        return harvested;
+                    }
+                    logSink.log("SCRIPT", "Pre-build hook completed (exit 0); proceeding to Gradle compilation...");
+                } finally {
+                    prepared.cleanup();
+                }
+            }
+
+            GradleRunResult runRes = runGradleProcess(buildJobId, args, projectDir, effectiveEnv, cancelFlag, logSink);
             if (runRes.exitCode != 0 && canUseGradleOffline && isOfflineCacheMissFailure(runRes.outputTail)) {
                 logSink.log("GRADLE", "Offline build missed uncached transitive Maven/AAR dependencies; retrying online once to populate global cache...");
                 List<String> onlineArgs = new ArrayList<>(args);
                 onlineArgs.remove("--offline");
-                runRes = runGradleProcess(buildJobId, onlineArgs, projectDir, buildEnv, cancelFlag, logSink);
+                runRes = runGradleProcess(buildJobId, onlineArgs, projectDir, effectiveEnv, cancelFlag, logSink);
             }
             if (runRes.exitCode != 0) {
                 throw new IOException("Gradle task '" + task + "' failed with exit code " + runRes.exitCode);
@@ -800,6 +957,9 @@ public final class ApkBuildOrchestrator {
                 ? "app/build/outputs/bundle" : "app/build/outputs/apk");
             String ext = "aab".equalsIgnoreCase(outputFormat) ? ".aab" : ".apk";
             File newest = findNewestArtifact(outputDir, ext, compileStartMs);
+            if (newest == null) {
+                newest = BuildScriptManager.harvestBuiltArtifact(projectDir, outputFormat, compileStartMs, runRes.outputTail);
+            }
             if (newest == null) {
                 throw new IOException("Gradle succeeded but no newly compiled " + ext + " was found under " + outputDir.getAbsolutePath());
             }
@@ -872,29 +1032,227 @@ public final class ApkBuildOrchestrator {
         }
 
         /**
-         * Replaces x86_64 NDK llvm-strip binaries with a lightweight wrapper delegating to
-         * Termux's native ARM64 llvm-strip so AGP stripDebugDebugSymbols succeeds cleanly
-         * without `syntax error: unexpected '('` on ARM64 Android hosts.
+         * Replaces an x86_64 ELF NDK/SDK binary with a lightweight wrapper delegating to
+         * Termux's native ARM64 binary so ndk-build, CMake, Clang, LLD, and llvm-strip
+         * execute natively on ARM64 Android hosts without `Exec format error`.
          */
         public static boolean bridgeArm64NdkStripBinary(@NonNull File ndkStripBin,
                                                         @NonNull File nativeStripBin,
                                                         @NonNull String shPath) throws IOException {
-            if (!ndkStripBin.isFile() || !isX86_64Elf(ndkStripBin) || !nativeStripBin.isFile()) {
+            return bridgeArm64NdkBinaryWithArgs(ndkStripBin, nativeStripBin, shPath, null);
+        }
+
+        public static boolean bridgeArm64NdkBinaryWithArgs(@NonNull File targetBin,
+                                                           @NonNull File nativeBin,
+                                                           @NonNull String shPath,
+                                                           @Nullable String extraArgs) throws IOException {
+            if (!targetBin.isFile() || !isX86_64Elf(targetBin) || !nativeBin.isFile()) {
                 return false;
             }
-            File backup = new File(ndkStripBin.getParentFile(), ndkStripBin.getName() + ".x86_64.bak");
+            backupAndRemoveX86Binary(targetBin);
+            String extra = (extraArgs != null && !extraArgs.trim().isEmpty()) ? (" " + extraArgs.trim()) : "";
+            String wrapper = "#!" + shPath + "\nexec \"" + nativeBin.getAbsolutePath() + "\"" + extra + " \"$@\"\n";
+            ProjectManagerAndScaffolder.writeText(targetBin, wrapper);
+            //noinspection ResultOfMethodCallIgnored
+            targetBin.setExecutable(true, false);
+            return true;
+        }
+
+        private static final String CLANG_BRIDGE_MARKER_V4 = "# APKBUILDER_NDK_CLANG_BRIDGE_V4";
+
+        /**
+         * Returns true if targetBin is an earlier V1/V2/V3 wrapper (backed up with .x86_64.bak)
+         * that should be upgraded in-place to the V4 sysroot + per-API CRT + static libc++ bridge.
+         */
+        public static boolean needsClangBridgeUpgrade(@NonNull File targetBin) {
+            if (!targetBin.isFile() || targetBin.length() > 16384L) return false;
+            File bak = new File(targetBin.getParentFile(), targetBin.getName() + ".x86_64.bak");
+            if (!bak.isFile()) return false;
+            String txt = BuildRequirementDetector.readFileQuietly(targetBin);
+            return txt.startsWith("#!") && !txt.contains(CLANG_BRIDGE_MARKER_V4);
+        }
+
+        /**
+         * Replaces an x86_64 NDK clang / clang++ / clang-XX binary (or upgrades a V1/V2/V3 wrapper)
+         * with a V4 smart ARM64 wrapper that:
+         *  1. Dispatches C vs C++ via `basename "$0"` and passes `-Qunused-arguments`.
+         *  2. Injects `--sysroot="$NDK_LLVM/sysroot"` (if not explicitly set) and `-resource-dir="$RES_DIR"`
+         *     so Termux Clang compiles and links against Android NDK headers & sysroot instead of Termux host libs.
+         *  3. On link invocations for any Android ABI (armeabi-v7a, arm64-v8a, x86, x86_64, riscv64),
+         *     resolves the exact per-API sysroot lib dir (`$NDK_LLVM/sysroot/usr/lib/$SYS_TRIPLE/$API_LEVEL`)
+         *     for `crtbegin_so.o` / `crtend_so.o` / `crtbegin_dynamic.o` / `libc.so` AND symlinks NDK's
+         *     `libclang_rt.builtins-<arch>-android.a`, `libunwind.a`, and `libatomic.a` into Termux Clang's
+         *     per-target `-print-runtime-dir`.
+         *  4. Translates `-static-libstdc++` (from `APP_STL := c++_static`) into `-nostdlib++` plus NDK's
+         *     real `libc++_static.a` & `libc++abi.a`, working around Termux's patched `clang++` driver
+         *     injecting a nonexistent static `-lc++_shared`.
+         */
+        public static boolean bridgeArm64NdkClangBinary(@NonNull File targetBin,
+                                                        @NonNull File nativeClang,
+                                                        @Nullable File nativeClangPp,
+                                                        @NonNull String shPath) throws IOException {
+            boolean isX86 = isX86_64Elf(targetBin);
+            boolean upgrade = !isX86 && needsClangBridgeUpgrade(targetBin);
+            if (!targetBin.isFile() || (!isX86 && !upgrade) || !nativeClang.isFile()) {
+                return false;
+            }
+            if (isX86) {
+                backupAndRemoveX86Binary(targetBin);
+            }
+            String ccPath = nativeClang.getAbsolutePath();
+            String cxxPath = (nativeClangPp != null && nativeClangPp.isFile()) ? nativeClangPp.getAbsolutePath() : ccPath;
+            String wrapper = "#!" + shPath + "\n"
+                + CLANG_BRIDGE_MARKER_V4 + "\n"
+                + "BIN_DIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+                + "NDK_LLVM=\"$(cd \"$BIN_DIR/..\" && pwd)\"\n"
+                + "NDK_SYSROOT=\"$NDK_LLVM/sysroot\"\n"
+                + "BASE_NAME=\"$(basename \"$0\")\"\n"
+                + "IS_CXX=0\n"
+                + "case \"$BASE_NAME\" in\n"
+                + "  *++*) NATIVE_CC=\"" + cxxPath + "\"; IS_CXX=1 ;;\n"
+                + "  *)    NATIVE_CC=\"" + ccPath + "\" ;;\n"
+                + "esac\n"
+                + "RES_DIR=\"\"\n"
+                + "for _d in \"$NDK_LLVM\"/lib/clang/* \"$NDK_LLVM\"/lib64/clang/*; do\n"
+                + "  if [ -d \"$_d/lib/linux\" ]; then RES_DIR=\"$_d\"; break; fi\n"
+                + "done\n"
+                + "if [ -z \"$RES_DIR\" ]; then\n"
+                + "  exec \"$NATIVE_CC\" -Qunused-arguments \"$@\"\n"
+                + "fi\n"
+                + "IS_COMPILE_ONLY=0\n"
+                + "HAS_SYSROOT=0\n"
+                + "HAS_STATIC_STL=0\n"
+                + "HAS_NOSTDLIBPP=0\n"
+                + "TARGET_TRIPLE=\"\"\n"
+                + "EXPECT_TARGET=0\n"
+                + "for _a in \"$@\"; do\n"
+                + "  if [ \"$EXPECT_TARGET\" = \"1\" ]; then\n"
+                + "    TARGET_TRIPLE=\"$_a\"\n"
+                + "    EXPECT_TARGET=0\n"
+                + "    continue\n"
+                + "  fi\n"
+                + "  case \"$_a\" in\n"
+                + "    -c|-S|-E|-M|-MM|--version|-v|-dumpmachine|-dumpversion|-print-*) IS_COMPILE_ONLY=1 ;;\n"
+                + "    --sysroot=*|--sysroot|-isysroot) HAS_SYSROOT=1 ;;\n"
+                + "    -static-libstdc++) HAS_STATIC_STL=1 ;;\n"
+                + "    -nostdlib++|-nostdlib|-nodefaultlibs) HAS_NOSTDLIBPP=1 ;;\n"
+                + "    --target=*) TARGET_TRIPLE=\"${_a#--target=}\" ;;\n"
+                + "    -target=*)  TARGET_TRIPLE=\"${_a#-target=}\" ;;\n"
+                + "    -target|--target) EXPECT_TARGET=1 ;;\n"
+                + "  esac\n"
+                + "done\n"
+                + "if [ -z \"$TARGET_TRIPLE\" ]; then\n"
+                + "  case \"$BASE_NAME\" in\n"
+                + "    *-clang++) TARGET_TRIPLE=\"${BASE_NAME%-clang++}\" ;;\n"
+                + "    *-clang)   TARGET_TRIPLE=\"${BASE_NAME%-clang}\" ;;\n"
+                + "  esac\n"
+                + "fi\n"
+                + "SYSROOT_ARG=\"\"\n"
+                + "if [ \"$HAS_SYSROOT\" = \"0\" ] && [ -d \"$NDK_SYSROOT\" ]; then\n"
+                + "  SYSROOT_ARG=\"--sysroot=$NDK_SYSROOT\"\n"
+                + "fi\n"
+                + "if [ \"$IS_COMPILE_ONLY\" = \"1\" ]; then\n"
+                + "  exec \"$NATIVE_CC\" ${SYSROOT_ARG:+\"$SYSROOT_ARG\"} -resource-dir=\"$RES_DIR\" -Qunused-arguments \"$@\"\n"
+                + "fi\n"
+                + "RT_ARCH=\"\"; LIB_ARCH=\"\"; SYS_TRIPLE=\"\"\n"
+                + "case \"$TARGET_TRIPLE\" in\n"
+                + "  aarch64*|arm64*) RT_ARCH=\"aarch64\"; LIB_ARCH=\"aarch64\"; SYS_TRIPLE=\"aarch64-linux-android\" ;;\n"
+                + "  arm*|thumb*)     RT_ARCH=\"arm\";     LIB_ARCH=\"arm\";     SYS_TRIPLE=\"arm-linux-androideabi\" ;;\n"
+                + "  i[3-6]86*)       RT_ARCH=\"i686\";    LIB_ARCH=\"i386\";    SYS_TRIPLE=\"i686-linux-android\" ;;\n"
+                + "  x86_64*)         RT_ARCH=\"x86_64\";  LIB_ARCH=\"x86_64\";  SYS_TRIPLE=\"x86_64-linux-android\" ;;\n"
+                + "  riscv64*)        RT_ARCH=\"riscv64\"; LIB_ARCH=\"riscv64\"; SYS_TRIPLE=\"riscv64-linux-android\" ;;\n"
+                + "esac\n"
+                + "API_LEVEL=\"\"\n"
+                + "_tmp=\"$TARGET_TRIPLE\"\n"
+                + "while [ -n \"$_tmp\" ]; do\n"
+                + "  case \"$_tmp\" in\n"
+                + "    *[0-9])\n"
+                + "      _rest=\"${_tmp%?}\"\n"
+                + "      _digit=\"${_tmp#\"$_rest\"}\"\n"
+                + "      API_LEVEL=\"${_digit}${API_LEVEL}\"\n"
+                + "      _tmp=\"$_rest\"\n"
+                + "      ;;\n"
+                + "    *) break ;;\n"
+                + "  esac\n"
+                + "done\n"
+                + "API_LIB_DIR=\"\"\n"
+                + "if [ -n \"$SYS_TRIPLE\" ] && [ -d \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE\" ]; then\n"
+                + "  if [ -n \"$API_LEVEL\" ] && [ -d \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/$API_LEVEL\" ]; then\n"
+                + "    API_LIB_DIR=\"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/$API_LEVEL\"\n"
+                + "  else\n"
+                + "    _best=\"\"\n"
+                + "    for _ad in \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE\"/[0-9]*; do\n"
+                + "      [ -d \"$_ad\" ] || continue\n"
+                + "      _num=\"$(basename \"$_ad\")\"\n"
+                + "      case \"$_num\" in *[!0-9]*) continue ;; esac\n"
+                + "      if [ -z \"$API_LEVEL\" ]; then\n"
+                + "        _best=\"$_ad\"\n"
+                + "      elif [ \"$_num\" -le \"$API_LEVEL\" ] 2>/dev/null; then\n"
+                + "        _best=\"$_ad\"\n"
+                + "      elif [ -z \"$_best\" ]; then\n"
+                + "        _best=\"$_ad\"\n"
+                + "      fi\n"
+                + "    done\n"
+                + "    API_LIB_DIR=\"$_best\"\n"
+                + "  fi\n"
+                + "fi\n"
+                + "if [ -n \"$RT_ARCH\" ] && [ -n \"$TARGET_TRIPLE\" ]; then\n"
+                + "  RUNTIME_DIR=\"$(\"$NATIVE_CC\" ${SYSROOT_ARG:+\"$SYSROOT_ARG\"} -resource-dir=\"$RES_DIR\" --target=\"$TARGET_TRIPLE\" -print-runtime-dir 2>/dev/null)\"\n"
+                + "  if [ -n \"$RUNTIME_DIR\" ]; then\n"
+                + "    case \"$RUNTIME_DIR\" in\n"
+                + "      \"$RES_DIR\"/*)\n"
+                + "        if [ ! -e \"$RUNTIME_DIR/libclang_rt.builtins.a\" ]; then\n"
+                + "          mkdir -p \"$RUNTIME_DIR\" 2>/dev/null || true\n"
+                + "          if [ -f \"$RES_DIR/lib/linux/libclang_rt.builtins-${RT_ARCH}-android.a\" ]; then\n"
+                + "            ln -sf \"$RES_DIR/lib/linux/libclang_rt.builtins-${RT_ARCH}-android.a\" \"$RUNTIME_DIR/libclang_rt.builtins.a\" 2>/dev/null || true\n"
+                + "          fi\n"
+                + "        fi\n"
+                + "        if [ -d \"$RES_DIR/lib/linux/$LIB_ARCH\" ]; then\n"
+                + "          for _lib in \"$RES_DIR/lib/linux/$LIB_ARCH\"/*.a \"$RES_DIR/lib/linux/$LIB_ARCH\"/*.so; do\n"
+                + "            [ -e \"$_lib\" ] || continue\n"
+                + "            _bn=\"$(basename \"$_lib\")\"\n"
+                + "            [ -e \"$RUNTIME_DIR/$_bn\" ] || ln -sf \"$_lib\" \"$RUNTIME_DIR/$_bn\" 2>/dev/null || true\n"
+                + "          done\n"
+                + "        fi\n"
+                + "        if [ ! -e \"$RUNTIME_DIR/libatomic.a\" ] && [ -f \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libatomic.a\" ]; then\n"
+                + "          ln -sf \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libatomic.a\" \"$RUNTIME_DIR/libatomic.a\" 2>/dev/null || true\n"
+                + "        fi\n"
+                + "        if [ ! -e \"$RUNTIME_DIR/libunwind.a\" ] && [ -f \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libunwind.a\" ]; then\n"
+                + "          ln -sf \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libunwind.a\" \"$RUNTIME_DIR/libunwind.a\" 2>/dev/null || true\n"
+                + "        fi\n"
+                + "        ;;\n"
+                + "    esac\n"
+                + "  fi\n"
+                + "  if [ \"$HAS_STATIC_STL\" = \"1\" ] && [ \"$HAS_NOSTDLIBPP\" = \"0\" ]; then\n"
+                + "    set -- \"$@\" -nostdlib++\n"
+                + "    if [ -f \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libc++_static.a\" ]; then\n"
+                + "      set -- \"$@\" \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libc++_static.a\"\n"
+                + "    fi\n"
+                + "    if [ -f \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libc++abi.a\" ]; then\n"
+                + "      set -- \"$@\" \"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE/libc++abi.a\"\n"
+                + "    fi\n"
+                + "  fi\n"
+                + "  exec \"$NATIVE_CC\" ${SYSROOT_ARG:+\"$SYSROOT_ARG\"} -resource-dir=\"$RES_DIR\" -B\"$BIN_DIR\" "
+                + "${API_LIB_DIR:+-B\"$API_LIB_DIR\"} -B\"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE\" -Qunused-arguments \"$@\" "
+                + "${RUNTIME_DIR:+-L\"$RUNTIME_DIR\"} ${API_LIB_DIR:+-L\"$API_LIB_DIR\"} "
+                + "-L\"$RES_DIR/lib/linux/$LIB_ARCH\" -L\"$RES_DIR/lib/linux\" -L\"$NDK_SYSROOT/usr/lib/$SYS_TRIPLE\"\n"
+                + "fi\n"
+                + "exec \"$NATIVE_CC\" ${SYSROOT_ARG:+\"$SYSROOT_ARG\"} -resource-dir=\"$RES_DIR\" -B\"$BIN_DIR\" -Qunused-arguments \"$@\"\n";
+            ProjectManagerAndScaffolder.writeText(targetBin, wrapper);
+            //noinspection ResultOfMethodCallIgnored
+            targetBin.setExecutable(true, false);
+            return true;
+        }
+
+        private static void backupAndRemoveX86Binary(@NonNull File targetBin) {
+            File backup = new File(targetBin.getParentFile(), targetBin.getName() + ".x86_64.bak");
             if (!backup.exists()) {
                 //noinspection ResultOfMethodCallIgnored
-                ndkStripBin.renameTo(backup);
+                targetBin.renameTo(backup);
             } else {
                 //noinspection ResultOfMethodCallIgnored
-                ndkStripBin.delete();
+                targetBin.delete();
             }
-            String wrapper = "#!" + shPath + "\nexec \"" + nativeStripBin.getAbsolutePath() + "\" \"$@\"\n";
-            ProjectManagerAndScaffolder.writeText(ndkStripBin, wrapper);
-            //noinspection ResultOfMethodCallIgnored
-            ndkStripBin.setExecutable(true, false);
-            return true;
         }
 
         /**
@@ -916,16 +1274,84 @@ public final class ApkBuildOrchestrator {
             return baseTask;
         }
 
-        private static void bridgeArm64NdkToolsIfNeeded(@NonNull File sdkRoot, @NonNull LogSink logSink) {
+        private static void bridgeArm64NdkToolsIfNeeded(@NonNull File sdkRoot,
+                                                        @NonNull Map<String, String> buildEnv,
+                                                        @NonNull LogSink logSink) {
             String arch = System.getProperty("os.arch", "").toLowerCase(Locale.US);
             if (!arch.contains("aarch64") && !arch.contains("arm64")) return;
             String prefix = TermuxConstants.TERMUX_PREFIX_DIR_PATH;
-            String shPath = new File(prefix, "bin/sh").isFile() ? (prefix + "/bin/sh") : "/system/bin/sh";
-            bridgeArm64SdkAndNdkTools(sdkRoot, new File(prefix, "bin"), shPath, logSink);
+            File nativeBinDir = new File(prefix, "bin");
+            String shPath = new File(nativeBinDir, "sh").isFile() ? (prefix + "/bin/sh") : "/system/bin/sh";
+
+            // Auto-install missing ARM64 Termux native NDK build packages (make, clang, lld, llvm)
+            // whenever an NDK with unbridged x86_64 binaries is present in ANDROID_HOME/ndk.
+            ensureTermuxNativeNdkHostPackagesIfNeeded(sdkRoot, nativeBinDir, buildEnv, logSink);
+
+            bridgeArm64SdkAndNdkTools(sdkRoot, nativeBinDir, shPath, logSink);
+        }
+
+        private static void ensureTermuxNativeNdkHostPackagesIfNeeded(@NonNull File sdkRoot,
+                                                                      @NonNull File nativeBinDir,
+                                                                      @NonNull Map<String, String> buildEnv,
+                                                                      @NonNull LogSink logSink) {
+            File ndkParent = new File(sdkRoot, "ndk");
+            if (!ndkParent.isDirectory()) return;
+            boolean hasUnbridgedNdk = false;
+            File[] ndkDirs = ndkParent.listFiles();
+            if (ndkDirs != null) {
+                for (File nd : ndkDirs) {
+                    if (!nd.isDirectory()) continue;
+                    File prebuiltMake = new File(nd, "prebuilt/linux-x86_64/bin/make");
+                    File llvmClang = new File(nd, "toolchains/llvm/prebuilt/linux-x86_64/bin/clang");
+                    File llvmStrip = new File(nd, "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip");
+                    File llvmPy = new File(nd, "toolchains/llvm/prebuilt/linux-x86_64/python3/bin/python3");
+                    if (isX86_64Elf(prebuiltMake) || isX86_64Elf(llvmClang) || isX86_64Elf(llvmStrip) || isX86_64Elf(llvmPy)) {
+                        hasUnbridgedNdk = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasUnbridgedNdk) return;
+
+            List<String> missingPkgs = new ArrayList<>();
+            if (!new File(nativeBinDir, "make").isFile()) missingPkgs.add("make");
+            if (!new File(nativeBinDir, "clang").isFile()) missingPkgs.add("clang");
+            if (!new File(nativeBinDir, "ld.lld").isFile() && !new File(nativeBinDir, "lld").isFile()) missingPkgs.add("lld");
+            if (!new File(nativeBinDir, "llvm-strip").isFile()) missingPkgs.add("llvm");
+            if (!new File(nativeBinDir, "python3").isFile() && !new File(nativeBinDir, "python").isFile()) missingPkgs.add("python");
+            if (missingPkgs.isEmpty()) return;
+
+            File aptGet = new File(nativeBinDir, "apt-get");
+            File bash = new File(nativeBinDir, "bash");
+            if (!aptGet.isFile() || !bash.isFile()) return;
+
+            String pkgArgs = String.join(" ", missingPkgs);
+            logSink.log("NDK-BRIDGE", "Installing missing ARM64 Termux native build tools (" + pkgArgs + ") to bridge x86_64 NDK...");
+            try {
+                String installCmd = "export DEBIAN_FRONTEND=noninteractive; "
+                    + "apt-get update -y >/dev/null 2>&1 || true; "
+                    + "apt-get install -y -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold' " + pkgArgs;
+                ProcessBuilder pb = new ProcessBuilder(bash.getAbsolutePath(), "-c", installCmd);
+                pb.redirectErrorStream(true);
+                pb.environment().putAll(buildEnv);
+                pb.environment().put("DEBIAN_FRONTEND", "noninteractive");
+                Process proc = pb.start();
+                try { proc.getOutputStream().close(); } catch (IOException ignored) {}
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        logSink.log("NDK-BRIDGE", line);
+                    }
+                }
+                proc.waitFor();
+            } catch (Exception e) {
+                logSink.log("NDK-BRIDGE", "Native NDK tool install warning: " + e.getMessage());
+            }
         }
 
         /**
-         * Bridges all x86_64 ELF NDK LLVM binutils (llvm-strip, llvm-objcopy, etc.) and
+         * Bridges all x86_64 ELF NDK host binaries (prebuilt GNU make/yasm/python3, LLVM
+         * clang/clang++/clang-XX/ld.lld/lld/llvm-strip/llvm-objcopy/llvm-ar/etc.) and
          * Android SDK CMake/Ninja binaries to their native ARM64 Termux equivalents.
          */
         public static int bridgeArm64SdkAndNdkTools(@NonNull File sdkRoot,
@@ -934,24 +1360,137 @@ public final class ApkBuildOrchestrator {
                                                     @Nullable LogSink logSink) {
             int bridgedCount = 0;
 
-            // 1. Bridge NDK x86_64 LLVM binutils (llvm-strip, llvm-objcopy, etc.)
             File ndkParent = new File(sdkRoot, "ndk");
             if (ndkParent.isDirectory()) {
+                // 1a. Bridge NDK prebuilt/linux-x86_64/bin/* (GNU make for ndk-build, yasm, python3)
+                String[][] prebuiltTools = new String[][] {
+                    {"make", "make", "gmake"},
+                    {"yasm", "yasm", "yasm"},
+                    {"python3", "python3", "python"},
+                    {"python", "python3", "python"}
+                };
+
+                // 1b. Bridge NDK LLVM linkers & binutils (order matters: bridge ld.lld & ld BEFORE lld)
                 String[][] ndkTools = new String[][] {
+                    {"ld.lld", "ld.lld", "lld"},
+                    {"ld", "ld.lld", "lld"},
+                    {"lld", "lld", "ld.lld"},
                     {"llvm-strip", "llvm-strip", "strip"},
                     {"llvm-objcopy", "llvm-objcopy", "objcopy"},
                     {"llvm-ar", "llvm-ar", "ar"},
                     {"llvm-ranlib", "llvm-ranlib", "ranlib"},
                     {"llvm-nm", "llvm-nm", "nm"},
                     {"llvm-readelf", "llvm-readelf", "readelf"},
-                    {"llvm-objdump", "llvm-objdump", "objdump"}
+                    {"llvm-objdump", "llvm-objdump", "objdump"},
+                    {"llvm-as", "llvm-as", "as"},
+                    {"llvm-link", "llvm-link", "llvm-link"},
+                    {"llvm-dwp", "llvm-dwp", "llvm-dwp"},
+                    {"llvm-symbolizer", "llvm-symbolizer", "llvm-symbolizer"},
+                    {"llvm-profdata", "llvm-profdata", "llvm-profdata"},
+                    {"llvm-cov", "llvm-cov", "llvm-cov"},
+                    {"llvm-size", "llvm-size", "size"},
+                    {"llvm-strings", "llvm-strings", "strings"},
+                    {"llvm-rc", "llvm-rc", "llvm-rc"}
                 };
+
+                File nativeClang = new File(nativeBinDir, "clang");
+                File nativeClangPp = new File(nativeBinDir, "clang++");
+
                 File[] ndkDirs = ndkParent.listFiles();
                 if (ndkDirs != null) {
                     for (File nd : ndkDirs) {
                         if (!nd.isDirectory()) continue;
+
+                        // Bridge prebuilt/linux-x86_64/bin/{make,yasm,python3}
+                        File prebuiltBinDir = new File(nd, "prebuilt/linux-x86_64/bin");
+                        if (prebuiltBinDir.isDirectory()) {
+                            for (String[] spec : prebuiltTools) {
+                                File targetBin = new File(prebuiltBinDir, spec[0]);
+                                if (!targetBin.isFile() || !isX86_64Elf(targetBin)) continue;
+                                File nativeBin = findFirstExistingFile(nativeBinDir, spec[1], spec[2]);
+                                if (nativeBin == null) continue;
+                                try {
+                                    if (bridgeArm64NdkBinaryWithArgs(targetBin, nativeBin, shPath, null)) {
+                                        bridgedCount++;
+                                        if (logSink != null) {
+                                            logSink.log("GRADLE", "Bridged x86_64 NDK prebuilt " + spec[0] + " (" + nd.getName() + ") -> " + nativeBin.getAbsolutePath());
+                                        }
+                                    }
+                                } catch (Exception e) {
+                                    if (logSink != null) {
+                                        logSink.log("GRADLE", "NDK prebuilt " + spec[0] + " bridge warning: " + e.getMessage());
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bridge toolchains/llvm/prebuilt/linux-x86_64/python3/bin/* (NDK embedded python3)
+                        File llvmPyDir = new File(nd, "toolchains/llvm/prebuilt/linux-x86_64/python3/bin");
+                        if (llvmPyDir.isDirectory()) {
+                            File nativePy = findFirstExistingFile(nativeBinDir, "python3", "python");
+                            if (nativePy != null) {
+                                File[] pyBins = llvmPyDir.listFiles();
+                                if (pyBins != null) {
+                                    Arrays.sort(pyBins, Comparator.comparing(File::getName));
+                                    for (File pyBin : pyBins) {
+                                        if (!pyBin.isFile() || !pyBin.getName().startsWith("python") || !isX86_64Elf(pyBin)) continue;
+                                        try {
+                                            if (bridgeArm64NdkBinaryWithArgs(pyBin, nativePy, shPath, null)) {
+                                                bridgedCount++;
+                                                if (logSink != null) {
+                                                    logSink.log("GRADLE", "Bridged x86_64 NDK llvm " + pyBin.getName() + " (" + nd.getName() + ") -> " + nativePy.getAbsolutePath());
+                                                }
+                                            }
+                                        } catch (Exception e) {
+                                            if (logSink != null) {
+                                                logSink.log("GRADLE", "NDK llvm " + pyBin.getName() + " bridge warning: " + e.getMessage());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bridge toolchains/llvm/prebuilt/linux-x86_64/bin/*
                         File binDir = new File(nd, "toolchains/llvm/prebuilt/linux-x86_64/bin");
                         if (!binDir.isDirectory()) continue;
+
+                        // Bridge clang++, clang, versioned clang-XX, and any x86_64 ELF target clang binaries
+                        // Order: clang++ BEFORE clang BEFORE clang-XX so symlinks are cleanly unlinked
+                        if (nativeClang.isFile()) {
+                            List<File> clangTargets = new ArrayList<>();
+                            clangTargets.add(new File(binDir, "clang++"));
+                            clangTargets.add(new File(binDir, "clang"));
+                            File[] allBins = binDir.listFiles();
+                            if (allBins != null) {
+                                Arrays.sort(allBins, Comparator.comparing(File::getName));
+                                for (File f : allBins) {
+                                    String n = f.getName();
+                                    if ("clang".equals(n) || "clang++".equals(n)) continue;
+                                    if (n.matches("^clang-[0-9]+(\\.[0-9]+)*$")
+                                            || n.endsWith("-clang") || n.endsWith("-clang++")) {
+                                        clangTargets.add(f);
+                                    }
+                                }
+                            }
+                            for (File targetClang : clangTargets) {
+                                if (!targetClang.isFile() || (!isX86_64Elf(targetClang) && !needsClangBridgeUpgrade(targetClang))) continue;
+                                try {
+                                    if (bridgeArm64NdkClangBinary(targetClang, nativeClang, nativeClangPp, shPath)) {
+                                        bridgedCount++;
+                                        if (logSink != null) {
+                                            logSink.log("GRADLE", "Bridged x86_64 NDK " + targetClang.getName() + " (" + nd.getName() + ") -> " + nativeClang.getAbsolutePath() + " (V4 sysroot + CRT + static libc++)");
+                                        }
+                                    }
+                                } catch (Exception e) {
+                                    if (logSink != null) {
+                                        logSink.log("GRADLE", "NDK " + targetClang.getName() + " bridge warning: " + e.getMessage());
+                                    }
+                                }
+                            }
+                        }
+
+                        // Bridge LLD linkers & LLVM binutils
                         for (String[] spec : ndkTools) {
                             File targetBin = new File(binDir, spec[0]);
                             if (!targetBin.isFile() || !isX86_64Elf(targetBin)) continue;

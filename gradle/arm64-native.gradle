@@ -331,6 +331,29 @@ ext.bridgeArm64NdkStripTool = { Project proj ->
     }
 
     if (ndkDir == null || !ndkDir.isDirectory()) return false
+
+    // 1b. Bridge x86_64 NDK prebuilt GNU Make (used by ndk-build / Android.mk)
+    def ndkPrebuiltBin = new File(ndkDir, "prebuilt/linux-x86_64/bin")
+    if (ndkPrebuiltBin.isDirectory()) {
+        def nativeMake = rootProject.ext.findTermuxTool("make", false)
+        if (nativeMake != null) {
+            rootProject.ext.bridgeX86_64BinaryToNative(new File(ndkPrebuiltBin, "make"), nativeMake, shBin)
+        }
+    }
+
+    // 1c. Bridge x86_64 NDK LLVM embedded python3
+    def ndkLlvmPyDir = new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/python3/bin")
+    if (ndkLlvmPyDir.isDirectory()) {
+        def nativePy = rootProject.ext.findTermuxTool("python3", false) ?: rootProject.ext.findTermuxTool("python", false)
+        if (nativePy != null) {
+            (ndkLlvmPyDir.listFiles() ?: [] as File[]).each { f ->
+                if (f.isFile() && f.name.startsWith("python")) {
+                    rootProject.ext.bridgeX86_64BinaryToNative(f, nativePy, shBin)
+                }
+            }
+        }
+    }
+
     def ndkBinDir = new File(ndkDir, "toolchains/llvm/prebuilt/linux-x86_64/bin")
     if (!ndkBinDir.isDirectory()) return true
 
@@ -346,8 +369,12 @@ ext.bridgeArm64NdkStripTool = { Project proj ->
         } catch (Exception ignored) {}
     }
 
-    // 2. Bridge x86_64 NDK LLVM binutils (llvm-strip, llvm-objcopy, etc.) used by Debug & Release builds
+    // 2. Bridge x86_64 NDK Clang/LLD compilers & LLVM binutils used by Debug & Release builds
+    def nativeLld = rootProject.ext.findTermuxTool("ld.lld", false) ?: rootProject.ext.findTermuxTool("lld", false)
     def ndkToolMap = [
+        "ld.lld"      : nativeLld,
+        "ld"          : nativeLld,
+        "lld"         : rootProject.ext.findTermuxTool("lld", false) ?: nativeLld,
         "llvm-strip"  : nativeStrip,
         "llvm-objcopy": nativeObjcopy,
         "llvm-ar"     : rootProject.ext.findTermuxTool("llvm-ar", false),

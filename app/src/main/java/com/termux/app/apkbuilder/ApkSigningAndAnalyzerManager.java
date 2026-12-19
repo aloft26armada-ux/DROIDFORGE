@@ -26,8 +26,10 @@ import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.Enumeration;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.zip.ZipFile;
 
@@ -173,6 +175,54 @@ public final class ApkSigningAndAnalyzerManager {
             .put("deleted_id", artifactId)
             .put("deleted_file", deletedName)
             .put("freed_bytes", freedBytes);
+    }
+
+    @NonNull
+    public JSONObject purgeAllArtifactsForOwner(@NonNull String ownerId,
+                                                @Nullable Set<String> skipBuildJobIds) throws Exception {
+        List<JSONObject> artifacts = mDb.listArtifacts(null, ownerId);
+        int deletedCount = 0;
+        long totalFreed = 0L;
+        String rootCanon = mArtifactsRoot.getCanonicalPath();
+
+        for (JSONObject art : artifacts) {
+            String jobId = art.optString("build_job_id", "");
+            if (skipBuildJobIds != null && !jobId.isEmpty() && skipBuildJobIds.contains(jobId)) {
+                continue;
+            }
+            String artId = art.optString("id", "");
+            long sz = art.optLong("file_size", 0L);
+            File f = new File(art.optString("storage_location", ""));
+            if (f.exists()) {
+                try {
+                    String fileCanon = f.getCanonicalPath();
+                    if (fileCanon.startsWith(rootCanon + File.separator)) {
+                        sz = Math.max(sz, f.length());
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                        File parent = f.getParentFile();
+                        if (parent != null && parent.isDirectory()
+                                && parent.getCanonicalPath().startsWith(rootCanon + File.separator)) {
+                            String[] rem = parent.list();
+                            if (rem != null && rem.length == 0) {
+                                //noinspection ResultOfMethodCallIgnored
+                                parent.delete();
+                            }
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            if (!artId.isEmpty() && mDb.deleteArtifact(artId, ownerId)) {
+                deletedCount++;
+                totalFreed += Math.max(0L, sz);
+            }
+        }
+
+        return new JSONObject()
+            .put("ok", true)
+            .put("deleted_artifacts", deletedCount)
+            .put("freed_bytes", totalFreed);
     }
 
     @NonNull

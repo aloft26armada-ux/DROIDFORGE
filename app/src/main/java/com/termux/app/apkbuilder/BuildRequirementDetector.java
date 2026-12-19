@@ -195,6 +195,35 @@ public final class BuildRequirementDetector {
                 requiredJava, gradleVersion, gradleDistUrl, agpVersion,
                 compileSdk, targetSdk, minSdk, hasNdk
             );
+
+            // Detect project build scripts (read-only static inspection + hash-pinned trust status)
+            JSONObject buildScriptsSummary = BuildScriptManager.buildDetectionSummary(projectDir, buildType, outputFormat);
+            manifest.put("build_scripts", buildScriptsSummary);
+            if (buildScriptsSummary.optBoolean("has_scripts", false)) {
+                String recScript = buildScriptsSummary.optString("selected_script", "");
+                JSONArray detectedScripts = buildScriptsSummary.optJSONArray("scripts");
+                if (detectedScripts != null) {
+                    for (int si = 0; si < detectedScripts.length(); si++) {
+                        JSONObject sc = detectedScripts.optJSONObject(si);
+                        if (sc == null || !recScript.equals(sc.optString("path"))) continue;
+                        if (sc.optBoolean("hash_changed", false)) {
+                            compatIssues.put(makeIssue("WARNING", "BUILD_SCRIPT_MODIFIED",
+                                "Build script '" + recScript + "' changed since last approval — review and re-approve before running."));
+                        }
+                        JSONArray missingCli = sc.optJSONArray("missing_tools");
+                        if (missingCli != null && missingCli.length() > 0) {
+                            StringBuilder msb = new StringBuilder();
+                            for (int mi = 0; mi < missingCli.length(); mi++) {
+                                if (mi > 0) msb.append(", ");
+                                msb.append(missingCli.optString(mi));
+                            }
+                            compatIssues.put(makeIssue("WARNING", "BUILD_SCRIPT_MISSING_TOOLS",
+                                "Script '" + recScript + "' references Termux tool(s) not yet installed: " + msb));
+                        }
+                        break;
+                    }
+                }
+            }
             manifest.put("compatibility_issues", compatIssues);
 
             List<JSONObject> requiredItems = buildNormalizedRequirementList(

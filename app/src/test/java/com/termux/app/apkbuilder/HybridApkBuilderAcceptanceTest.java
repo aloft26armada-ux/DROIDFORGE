@@ -1116,4 +1116,827 @@ public class HybridApkBuilderAcceptanceTest {
             // expected
         }
     }
+
+    @Test
+    public void test22_aiMultiProviderAutoDetectModelFetchAndCodingPatchAgent() throws Exception {
+        // 1. Verify API key prefix auto-detection across all major providers
+        assertEquals("gemini", AiAppAssistantEngine.detectProviderFromApiKey("AIzaSyDummyKey1234567890", ""));
+        assertEquals("anthropic", AiAppAssistantEngine.detectProviderFromApiKey("sk-ant-api03-dummy12345", ""));
+        assertEquals("openrouter", AiAppAssistantEngine.detectProviderFromApiKey("sk-or-v1-dummy12345", ""));
+        assertEquals("groq", AiAppAssistantEngine.detectProviderFromApiKey("gsk_dummyKey12345678", ""));
+        assertEquals("xai", AiAppAssistantEngine.detectProviderFromApiKey("xai-dummyKey12345678", ""));
+        assertEquals("perplexity", AiAppAssistantEngine.detectProviderFromApiKey("pplx-dummyKey12345678", ""));
+        assertEquals("fireworks", AiAppAssistantEngine.detectProviderFromApiKey("fw_dummyKey12345678", ""));
+        assertEquals("together", AiAppAssistantEngine.detectProviderFromApiKey("tgp_v1_dummyKey123456", ""));
+        assertEquals("openai", AiAppAssistantEngine.detectProviderFromApiKey("sk-proj-dummyKey12345", ""));
+        assertEquals("custom", AiAppAssistantEngine.detectProviderFromApiKey("my_local_token", "http://localhost:11434/v1"));
+
+        final String gemKey = "AIzaSyTestGeminiKey_9876543210";
+        final String dsKey = "sk-deepseekOnlyKey_1122334455";
+        final AtomicBoolean sawProjectFileInPrompt = new AtomicBoolean(false);
+
+        AiAppAssistantEngine.AiHttpClient mockAiHttp = (method, fullUrl, headers, jsonBody) -> {
+            Map<String, String> hdrs = new java.util.HashMap<>();
+            // Gemini live model list
+            if ("GET".equals(method) && fullUrl.contains("generativelanguage.googleapis.com") && fullUrl.contains("/models?")) {
+                if (!fullUrl.contains(gemKey)) {
+                    return new AiAppAssistantEngine.HttpResponse(401, "{\"error\":{\"message\":\"API key not valid\"}}", hdrs);
+                }
+                return new AiAppAssistantEngine.HttpResponse(200,
+                    "{\"models\":["
+                    + "{\"name\":\"models/text-embedding-004\",\"displayName\":\"Embedding\",\"supportedGenerationMethods\":[\"embedContent\"]},"
+                    + "{\"name\":\"models/gemini-2.5-flash\",\"displayName\":\"Gemini 2.5 Flash\",\"inputTokenLimit\":1048576,\"supportedGenerationMethods\":[\"generateContent\"]},"
+                    + "{\"name\":\"models/gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\",\"inputTokenLimit\":1048576,\"supportedGenerationMethods\":[\"generateContent\"]}"
+                    + "]}", hdrs);
+            }
+            // OpenAI rejects DeepSeek key -> triggers automatic DeepSeek fallback probe
+            if ("GET".equals(method) && fullUrl.equals("https://api.openai.com/v1/models")) {
+                return new AiAppAssistantEngine.HttpResponse(401, "{\"error\":{\"message\":\"Incorrect API key\"}}", hdrs);
+            }
+            if ("GET".equals(method) && fullUrl.equals("https://api.deepseek.com/v1/models")) {
+                if (("Bearer " + dsKey).equals(headers.get("Authorization"))) {
+                    return new AiAppAssistantEngine.HttpResponse(200,
+                        "{\"data\":[{\"id\":\"deepseek-chat\"},{\"id\":\"deepseek-coder\"},{\"id\":\"deepseek-reasoner\"}]}", hdrs);
+                }
+                return new AiAppAssistantEngine.HttpResponse(401, "{\"error\":{\"message\":\"Invalid\"}}", hdrs);
+            }
+            // Gemini coding agent call -> returns surgical search/replace JSON patch
+            if ("POST".equals(method) && fullUrl.contains(":generateContent")) {
+                if (jsonBody != null && jsonBody.contains("TerminalColors.parse(studioBgHex)")) {
+                    sawProjectFileInPrompt.set(true);
+                }
+                String agentJson = "{\"analysis\":\"TerminalColors.parse is package-private; use public Color.parseColor instead.\","
+                    + "\"plan\":[\"Replace TerminalColors.parse with Color.parseColor in Helper.java\"],"
+                    + "\"verify_task\":\":app:compileDebugJavaWithJavac\","
+                    + "\"patches\":[{\"action\":\"edit\",\"path\":\"app/src/main/java/com/test/Helper.java\","
+                    + "\"reason\":\"Use public Android Color.parseColor API\","
+                    + "\"search\":\"int parsedBg = TerminalColors.parse(studioBgHex);\","
+                    + "\"replace\":\"int parsedBg = Color.parseColor(studioBgHex);\"}]}";
+                try {
+                    String wrapped = new JSONObject().put("candidates", new org.json.JSONArray().put(
+                        new JSONObject().put("content", new JSONObject().put("parts", new org.json.JSONArray().put(
+                            new JSONObject().put("text", agentJson)))))).toString();
+                    return new AiAppAssistantEngine.HttpResponse(200, wrapped, hdrs);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            }
+            return new AiAppAssistantEngine.HttpResponse(404, "{\"error\":{\"message\":\"Not found\"}}", hdrs);
+        };
+
+        AiAppAssistantEngine ai = new AiAppAssistantEngine(mCtx, mDb, mProjects, mCache, mKeysRoot, mockAiHttp);
+
+        // 2. Save Gemini key with provider="auto" -> auto-detects Gemini & auto-fetches models (filtering out embedding model!)
+        JSONObject saved = ai.saveAiConfig("user_a", new JSONObject()
+            .put("provider", "auto")
+            .put("api_key", gemKey)
+            .put("fetch_models", true));
+        assertTrue(saved.getBoolean("ok"));
+        assertFalse("Raw API key must never appear in public API response", saved.toString().contains(gemKey));
+        JSONObject cfgA = saved.getJSONObject("config");
+        assertTrue(cfgA.getBoolean("connected"));
+        assertEquals("gemini", cfgA.getString("provider"));
+        assertEquals("gemini-2.5-pro", cfgA.getString("model_id"));
+        assertEquals(2, cfgA.getInt("model_count")); // embedding excluded, 2.5-pro ranked first
+
+        // Verify DB ciphertext does not store plaintext key
+        JSONObject rawDb = mDb.getAiConfigRaw("user_a");
+        assertNotNull(rawDb);
+        assertFalse(rawDb.toString().contains(gemKey));
+
+        // 3. Multi-user isolation + OpenAI->DeepSeek automatic probe fallback for sk-... key
+        assertFalse(ai.getPublicAiConfig("user_b").getJSONObject("config").getBoolean("has_api_key"));
+        JSONObject dsDetect = ai.detectAndFetchModels("user_b", new JSONObject()
+            .put("provider", "auto")
+            .put("api_key", dsKey)
+            .put("persist", true));
+        assertTrue(dsDetect.getBoolean("ok"));
+        assertEquals("deepseek", dsDetect.getString("provider"));
+        assertEquals("deepseek-coder", dsDetect.getString("recommended_model"));
+        assertEquals("gemini", ai.getPublicAiConfig("user_a").getJSONObject("config").getString("provider"));
+
+        // 4. End-to-end Build-Aware Coding & Fix Agent: inspect file from compiler error -> surgical diff -> apply -> rollback
+        JSONObject proj = mProjects.createProject("user_a", "FixAgentApp", "com.test.fix", "java", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+        File helperFile = new File(projDir, "app/src/main/java/com/test/Helper.java");
+        String origCode = "package com.test;\nclass Helper {\n    int f(String studioBgHex) {\n        int parsedBg = TerminalColors.parse(studioBgHex);\n        return parsedBg;\n    }\n}\n";
+        ProjectManagerAndScaffolder.writeText(helperFile, origCode);
+
+        String buildErr = helperFile.getAbsolutePath() + ":4: error: parse(String) is not public in TerminalColors";
+        JSONObject agentRes = ai.runCodingAgent("user_a", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("mode", "fix_build")
+            .put("build_log", buildErr));
+        assertTrue(agentRes.getBoolean("ok"));
+        assertTrue("Agent must inspect failing file before proposing patches", sawProjectFileInPrompt.get());
+        org.json.JSONArray patches = agentRes.getJSONArray("patches");
+        assertEquals(1, patches.length());
+        assertEquals("VALID", patches.getJSONObject(0).getString("status"));
+        assertTrue(patches.getJSONObject(0).getBoolean("applicable"));
+        assertTrue(patches.getJSONObject(0).getString("diff_preview").contains("+ int parsedBg = Color.parseColor(studioBgHex);"));
+
+        // Apply patch atomically
+        JSONObject applyRes = ai.applyPatches("user_a", proj.getString("id"), patches);
+        assertTrue(applyRes.getBoolean("ok"));
+        assertEquals(1, applyRes.getInt("applied_count"));
+        String updatedCode = BuildRequirementDetector.readFileQuietly(helperFile);
+        assertTrue(updatedCode.contains("Color.parseColor(studioBgHex)"));
+        assertFalse(updatedCode.contains("TerminalColors.parse(studioBgHex)"));
+
+        // Rollback patch restores exact original file content
+        JSONObject rbRes = ai.rollbackPatches("user_a", applyRes.getString("patch_batch_id"));
+        assertTrue(rbRes.getBoolean("ok"));
+        assertEquals(origCode, BuildRequirementDetector.readFileQuietly(helperFile));
+
+        // Disconnect wipes user_a key without touching user_b
+        ai.disconnectAiConfig("user_a");
+        assertFalse(ai.getPublicAiConfig("user_a").getJSONObject("config").getBoolean("has_api_key"));
+        assertTrue(ai.getPublicAiConfig("user_b").getJSONObject("config").getBoolean("has_api_key"));
+    }
+
+    @Test
+    public void test23_claudeCodeInteractiveAgentToolsCreateDownloadShellAndRollback() throws Exception {
+        final String gemKey = "AIzaSyClaudeCodeLoopKey_1234567890";
+        final AtomicInteger llmTurn = new AtomicInteger(0);
+        final AtomicBoolean shellCalled = new AtomicBoolean(false);
+        final AtomicBoolean downloadCalled = new AtomicBoolean(false);
+
+        AiAppAssistantEngine.AiHttpClient mockLlm = (method, fullUrl, headers, jsonBody) -> {
+            Map<String, String> hdrs = new java.util.HashMap<>();
+            if ("GET".equals(method) && fullUrl.contains("/models?")) {
+                return new AiAppAssistantEngine.HttpResponse(200,
+                    "{\"models\":[{\"name\":\"models/gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\",\"supportedGenerationMethods\":[\"generateContent\"]}]}", hdrs);
+            }
+            if ("POST".equals(method) && fullUrl.contains(":generateContent")) {
+                int step = llmTurn.incrementAndGet();
+                String replyJson;
+                if (step == 1) {
+                    // Step 1: Agent creates a missing file, downloads a missing asset, and runs a Termux command!
+                    replyJson = "{\"thought\":\"Missing config file and remote asset detected — creating file, downloading asset, and verifying via Termux.\","
+                        + "\"tool_calls\":["
+                        + "{\"tool\":\"write_file\",\"args\":{\"path\":\"app/src/main/res/values/extra_colors.xml\",\"content\":\"<resources><color name=\\\"brand_cyan\\\">#00F0FF</color></resources>\\n\"}},"
+                        + "{\"tool\":\"download_file\",\"args\":{\"url\":\"https://example.com/assets/icon.bin\",\"dest_path\":\"app/src/main/assets/icon.bin\"}},"
+                        + "{\"tool\":\"run_termux_command\",\"args\":{\"command\":\"ls -la app/src/main/assets/icon.bin\"}}"
+                        + "],\"final_response\":\"\"}";
+                } else {
+                    // Step 2: Agent sees tool results, edits the file surgically, and finishes!
+                    assertTrue("Tool results must be fed back to LLM on step 2", jsonBody != null && jsonBody.contains("TOOL_RESULTS"));
+                    replyJson = "{\"thought\":\"All files created and downloaded; applying final polish.\","
+                        + "\"tool_calls\":[],"
+                        + "\"final_response\":\"Created app/src/main/res/values/extra_colors.xml, downloaded icon.bin into app/src/main/assets/, and verified it in Termux.\"}";
+                }
+                try {
+                    String wrapped = new JSONObject().put("candidates", new org.json.JSONArray().put(
+                        new JSONObject().put("content", new JSONObject().put("parts", new org.json.JSONArray().put(
+                            new JSONObject().put("text", replyJson)))))).toString();
+                    return new AiAppAssistantEngine.HttpResponse(200, wrapped, hdrs);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            }
+            return new AiAppAssistantEngine.HttpResponse(404, "{}", hdrs);
+        };
+
+        AiAgentOrchestrator.ShellRunner mockShell = (workDir, command, timeoutSec, cancelFlag, procRef) -> {
+            shellCalled.set(true);
+            return new AiAgentOrchestrator.ShellResult(0, "-rw-r--r-- 1 u0 icon.bin\n", false);
+        };
+        AiAgentOrchestrator.FileDownloader mockDownloader = (url, destFile) -> {
+            downloadCalled.set(true);
+            ProjectManagerAndScaffolder.writeText(destFile, "downloaded-binary-payload");
+            return new JSONObject().put("size_bytes", destFile.length()).put("sha256", "deadbeef");
+        };
+
+        AiAppAssistantEngine ai = new AiAppAssistantEngine(mCtx, mDb, mProjects, mCache, mKeysRoot, mockLlm);
+        ai.saveAiConfig("user_cc", new JSONObject().put("provider", "auto").put("api_key", gemKey).put("fetch_models", true));
+
+        JSONObject proj = mProjects.createProject("user_cc", "ClaudeCodeTest", "com.test.cc", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+
+        AiAgentOrchestrator orch = new AiAgentOrchestrator(mCtx, mDb, mProjects, ai, mockShell, mockDownloader);
+        JSONObject sess = orch.runUserTurnSynchronously("user_cc", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("message", "Fix missing extra_colors.xml and download icon.bin into assets")
+            .put("auto_approve", true));
+
+        assertTrue(sess.getBoolean("ok"));
+        assertEquals(2, llmTurn.get());
+        assertTrue("Expected Termux shell command to execute", shellCalled.get());
+        assertTrue("Expected file download into project to execute", downloadCalled.get());
+
+        File createdXml = new File(projDir, "app/src/main/res/values/extra_colors.xml");
+        File downloadedAsset = new File(projDir, "app/src/main/assets/icon.bin");
+        assertTrue("Missing XML file must actually be created on disk", createdXml.isFile());
+        assertTrue("Downloaded asset must actually be attached in project", downloadedAsset.isFile());
+
+        // Verify dangerous shell commands are blocked
+        assertNotNull(AiAgentOrchestrator.checkDangerousCommand("rm -rf /"));
+        assertNotNull(AiAgentOrchestrator.checkDangerousCommand("rm -rf $HOME"));
+
+        // Find checkpoint batch ID from assistant reply and verify rollback removes newly created/downloaded files
+        org.json.JSONArray tl = sess.getJSONArray("timeline");
+        String batchId = "";
+        for (int i = 0; i < tl.length(); i++) {
+            JSONObject it = tl.getJSONObject(i);
+            if ("assistant".equals(it.optString("type")) && !it.optString("patch_batch_id", "").isEmpty()) {
+                batchId = it.optString("patch_batch_id");
+            }
+        }
+        assertFalse("Expected rollback checkpoint batch ID", batchId.isEmpty());
+        JSONObject rb = orch.rollbackTurnCheckpoint("user_cc", sess.getString("session_id"), batchId);
+        assertTrue(rb.getBoolean("ok"));
+        assertFalse("Rollback must remove newly created XML file", createdXml.exists());
+        assertFalse("Rollback must remove newly downloaded asset", downloadedAsset.exists());
+    }
+
+    @Test
+    public void test24_aiToolCallArgumentNormalizationAllLlmFormats() throws Exception {
+        // 1. Flat top-level args (no nested "args")
+        JSONObject flatWrite = new JSONObject()
+            .put("tool", "write_file")
+            .put("path", "app/src/main/assets/hello.txt")
+            .put("content", "hi");
+        assertEquals("write_file", AiAgentOrchestrator.extractCanonicalToolName(flatWrite));
+        JSONObject flatWriteArgs = AiAgentOrchestrator.extractNormalizedToolArgs(flatWrite, "write_file");
+        assertEquals("app/src/main/assets/hello.txt", flatWriteArgs.getString("path"));
+        assertEquals("hi", flatWriteArgs.getString("content"));
+
+        // 2. OpenAI nested function + JSON-stringified arguments + alias keys ("bash", "cmd")
+        JSONObject openaiShell = new JSONObject()
+            .put("function", new JSONObject()
+                .put("name", "bash")
+                .put("arguments", "{\"cmd\":\"echo ok\",\"timeout\":30}"));
+        assertEquals("run_termux_command", AiAgentOrchestrator.extractCanonicalToolName(openaiShell));
+        JSONObject openaiArgs = AiAgentOrchestrator.extractNormalizedToolArgs(openaiShell, "run_termux_command");
+        assertEquals("echo ok", openaiArgs.getString("cmd"));
+
+        // 3. Anthropic style "name" + "input" + alias keys ("create_file", "file_path", "code")
+        JSONObject claudeWrite = new JSONObject()
+            .put("name", "create_file")
+            .put("input", new JSONObject().put("file_path", "app/Foo.kt").put("code", "class Foo"));
+        assertEquals("write_file", AiAgentOrchestrator.extractCanonicalToolName(claudeWrite));
+        JSONObject claudeArgs = AiAgentOrchestrator.extractNormalizedToolArgs(claudeWrite, "write_file");
+        assertEquals("app/Foo.kt", claudeArgs.getString("file_path"));
+        assertEquals("class Foo", claudeArgs.getString("code"));
+
+        // 4. Gemini style "parameters" + end-to-end execution with flat/alias tool calls
+        final String gemKey = "AIzaSyNormTestKey_1234567890";
+        final AtomicInteger turn = new AtomicInteger(0);
+        final AtomicBoolean ranTermuxCmd = new AtomicBoolean(false);
+        AiAppAssistantEngine.AiHttpClient mockLlm = (method, fullUrl, headers, jsonBody) -> {
+            Map<String, String> hdrs = new java.util.HashMap<>();
+            if ("GET".equals(method) && fullUrl.contains("/models?")) {
+                return new AiAppAssistantEngine.HttpResponse(200,
+                    "{\"models\":[{\"name\":\"models/gemini-2.5-pro\",\"displayName\":\"Gemini 2.5 Pro\",\"supportedGenerationMethods\":[\"generateContent\"]}]}", hdrs);
+            }
+            if ("POST".equals(method) && fullUrl.contains(":generateContent")) {
+                int step = turn.incrementAndGet();
+                String reply = step == 1
+                    ? "{\"thought\":\"Creating file with flat args and running command with parameters/cmd\","
+                        + "\"tool_calls\":["
+                        + "{\"tool\":\"write_file\",\"file_path\":\"app/src/main/assets/note.txt\",\"code\":\"hello world\"},"
+                        + "{\"tool\":\"run_termux_command\",\"parameters\":{\"cmd\":\"ls -la app/src/main/assets/note.txt\"}}"
+                        + "],\"final_response\":\"\"}"
+                    : "{\"thought\":\"Verified\",\"tool_calls\":[],\"final_response\":\"Created note.txt and ran command.\"}";
+                try {
+                    String wrapped = new JSONObject().put("candidates", new org.json.JSONArray().put(
+                        new JSONObject().put("content", new JSONObject().put("parts", new org.json.JSONArray().put(
+                            new JSONObject().put("text", reply)))))).toString();
+                    return new AiAppAssistantEngine.HttpResponse(200, wrapped, hdrs);
+                } catch (Exception e) {
+                    throw new IOException(e);
+                }
+            }
+            return new AiAppAssistantEngine.HttpResponse(404, "{}", hdrs);
+        };
+        AiAgentOrchestrator.ShellRunner mockShell = (workDir, command, timeoutSec, cancelFlag, procRef) -> {
+            assertEquals("ls -la app/src/main/assets/note.txt", command);
+            ranTermuxCmd.set(true);
+            return new AiAgentOrchestrator.ShellResult(0, "note.txt\n", false);
+        };
+        AiAgentOrchestrator.FileDownloader mockDl = (url, dest) -> new JSONObject().put("size_bytes", 0).put("sha256", "");
+
+        AiAppAssistantEngine ai = new AiAppAssistantEngine(mCtx, mDb, mProjects, mCache, mKeysRoot, mockLlm);
+        ai.saveAiConfig("user_norm", new JSONObject().put("provider", "auto").put("api_key", gemKey).put("fetch_models", true));
+        JSONObject proj = mProjects.createProject("user_norm", "NormTestApp", "com.test.norm", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+
+        AiAgentOrchestrator orch = new AiAgentOrchestrator(mCtx, mDb, mProjects, ai, mockShell, mockDl);
+        JSONObject sess = orch.runUserTurnSynchronously("user_norm", new JSONObject()
+            .put("project_id", proj.getString("id"))
+            .put("message", "Create note.txt and verify it in Termux")
+            .put("auto_approve", true));
+
+        assertTrue(sess.getBoolean("ok"));
+        assertTrue("Expected Termux shell command to run from parameters.cmd", ranTermuxCmd.get());
+        File note = new File(projDir, "app/src/main/assets/note.txt");
+        assertTrue("Expected note.txt to be created from flat file_path + code args", note.isFile());
+        assertEquals("hello world", BuildRequirementDetector.readFileQuietly(note));
+    }
+
+    @Test
+    public void test25_clearAllBuiltApksAndBuildHistoryWithOwnerIsolation() throws Exception {
+        ApkBuildOrchestrator orch = new ApkBuildOrchestrator(
+            mCtx, mDb, mCache,
+            new ResourceDownloaderAndProvisioner(mDb, mCache, createRecordingTransport(new AtomicInteger(0), 0)),
+            mSigning,
+            createMockGradleBackend(new AtomicBoolean(false), new AtomicInteger(0))
+        );
+
+        // Create two builds + built APKs for owner_a and one for owner_b
+        JSONObject projA = mProjects.createProject("owner_a", "ClearHistA", "com.test.cleara", "kotlin", "xml", "kotlin_xml", null);
+        JSONObject projB = mProjects.createProject("owner_b", "ClearHistB", "com.test.clearb", "kotlin", "xml", "kotlin_xml", null);
+
+        File logsDir = new File(mCtx.getFilesDir(), "apkbuilder_logs");
+        logsDir.mkdirs();
+        File logA1 = new File(logsDir, "job_clear_a1.log");
+        File logA2 = new File(logsDir, "job_clear_a2.log");
+        File logB1 = new File(logsDir, "job_clear_b1.log");
+        ProjectManagerAndScaffolder.writeText(logA1, "log a1");
+        ProjectManagerAndScaffolder.writeText(logA2, "log a2");
+        ProjectManagerAndScaffolder.writeText(logB1, "log b1");
+
+        mDb.createBuildJob("job_clear_a1", projA.getString("id"), "owner_a", "debug", "apk", logA1.getAbsolutePath());
+        mDb.createBuildJob("job_clear_a2", projA.getString("id"), "owner_a", "release", "apk", logA2.getAbsolutePath());
+        mDb.createBuildJob("job_clear_b1", projB.getString("id"), "owner_b", "debug", "apk", logB1.getAbsolutePath());
+
+        File apkA1 = createValidSyntheticApk(new File(mArtifactsRoot, "job_clear_a1"), "app-a1.apk");
+        File apkA2 = createValidSyntheticApk(new File(mArtifactsRoot, "job_clear_a2"), "app-a2.apk");
+        File apkB1 = createValidSyntheticApk(new File(mArtifactsRoot, "job_clear_b1"), "app-b1.apk");
+
+        mDb.saveArtifact(new JSONObject()
+            .put("id", "art_a1").put("build_job_id", "job_clear_a1").put("project_id", projA.getString("id"))
+            .put("owner_id", "owner_a").put("artifact_type", "apk").put("storage_location", apkA1.getAbsolutePath())
+            .put("file_size", apkA1.length()).put("sha256", "sha1").put("verification_status", "VERIFIED")
+            .put("metadata", new JSONObject()).put("created_at", System.currentTimeMillis()));
+        mDb.saveArtifact(new JSONObject()
+            .put("id", "art_a2").put("build_job_id", "job_clear_a2").put("project_id", projA.getString("id"))
+            .put("owner_id", "owner_a").put("artifact_type", "apk").put("storage_location", apkA2.getAbsolutePath())
+            .put("file_size", apkA2.length()).put("sha256", "sha2").put("verification_status", "VERIFIED")
+            .put("metadata", new JSONObject()).put("created_at", System.currentTimeMillis()));
+        mDb.saveArtifact(new JSONObject()
+            .put("id", "art_b1").put("build_job_id", "job_clear_b1").put("project_id", projB.getString("id"))
+            .put("owner_id", "owner_b").put("artifact_type", "apk").put("storage_location", apkB1.getAbsolutePath())
+            .put("file_size", apkB1.length()).put("sha256", "shab").put("verification_status", "VERIFIED")
+            .put("metadata", new JSONObject()).put("created_at", System.currentTimeMillis()));
+
+        // Clear all for owner_a
+        JSONObject res = orch.clearAllBuildHistoryAndArtifacts("owner_a", mSigning);
+        assertTrue(res.getBoolean("ok"));
+        assertEquals(2, res.getInt("deleted_builds"));
+        assertEquals(2, res.getInt("deleted_artifacts"));
+        assertEquals(2, res.getInt("deleted_logs"));
+        assertTrue(res.getLong("freed_bytes") > 0L);
+
+        // Verify owner_a files & DB records are gone
+        assertFalse(apkA1.exists());
+        assertFalse(apkA2.exists());
+        assertFalse(logA1.exists());
+        assertFalse(logA2.exists());
+        assertEquals(0, mDb.listBuildJobs(null, "owner_a", 50).size());
+        assertEquals(0, mDb.listArtifacts(null, "owner_a").size());
+
+        // Verify owner_b files & DB records are completely untouched
+        assertTrue(apkB1.isFile());
+        assertTrue(logB1.isFile());
+        assertEquals(1, mDb.listBuildJobs(null, "owner_b", 50).size());
+        assertEquals(1, mDb.listArtifacts(null, "owner_b").size());
+    }
+
+    @Test
+    public void test26_liveRealAppPreviewManifestXmlAndAssetInspection() throws Exception {
+        JSONObject proj = mProjects.createProject("user_lp", "LivePreviewDemo", "com.demo.livepreview", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/res/values/colors.xml"),
+            "<resources><color name=\"hero_blue\">#00F0FF</color></resources>\n");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/res/layout/activity_main.xml"),
+            "<LinearLayout xmlns:android=\"http://schemas.android.com/apk/res/android\" android:orientation=\"vertical\">\n"
+            + "  <TextView android:id=\"@+id/titleTxt\" android:text=\"@string/app_name\" android:textColor=\"@color/hero_blue\" />\n"
+            + "  <Button android:id=\"@+id/goBtn\" android:text=\"Launch Now\" />\n"
+            + "</LinearLayout>\n");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/assets/index.html"),
+            "<!DOCTYPE html><html><body><h1>Live Hybrid</h1></body></html>");
+
+        LiveAppPreviewManager lpMgr = new LiveAppPreviewManager(mCtx, mDb);
+        JSONObject state = lpMgr.buildLivePreviewState("user_lp", proj);
+        assertTrue(state.getBoolean("ok"));
+        assertEquals("com.demo.livepreview", state.getString("package_name"));
+        assertEquals("LivePreviewDemo", state.getString("app_label"));
+        assertFalse(state.getBoolean("has_built_apk"));
+        assertTrue(state.getBoolean("needs_rebuild"));
+
+        // Verify HTML asset discovery & secure asset resolution
+        assertEquals(1, state.getJSONArray("web_entries").length());
+        assertNotNull(lpMgr.resolvePreviewAssetFile(projDir, "index.html"));
+        org.junit.Assert.assertNull(lpMgr.resolvePreviewAssetFile(projDir, "../AndroidManifest.xml"));
+
+        // Verify XML layout tree resolved @string/app_name and @color/hero_blue
+        org.json.JSONArray layouts = state.getJSONArray("layouts");
+        assertTrue(layouts.length() >= 1);
+        JSONObject mainLay = layouts.getJSONObject(0);
+        assertEquals("activity_main.xml", mainLay.getString("name"));
+        JSONObject tree = mainLay.getJSONObject("tree");
+        assertEquals("LinearLayout", tree.getString("tag"));
+        JSONObject titleNode = tree.getJSONArray("children").getJSONObject(0);
+        assertEquals("LivePreviewDemo", titleNode.getString("resolved_text"));
+        assertEquals("#00F0FF", titleNode.getString("resolved_text_color"));
+    }
+
+    @Test
+    public void test27_bridgeArm64NdkMakeClangLldAndBinutils() throws Exception {
+        File fakeSdk = new File(mTempRoot, "fake_sdk_ndk29");
+        File fakeNativeBin = new File(mTempRoot, "fake_termux_bin_ndk29");
+        byte[] x86Elf = new byte[24];
+        x86Elf[0] = 0x7f; x86Elf[1] = 0x45; x86Elf[2] = 0x4c; x86Elf[3] = 0x46;
+        x86Elf[18] = 62; x86Elf[19] = 0;
+
+        File ndkMake = new File(fakeSdk, "ndk/29.0.14206865/prebuilt/linux-x86_64/bin/make");
+        File ndkClangPp = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++");
+        File ndkClang = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang");
+        File ndkClang20 = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang-20");
+        File ndkLdLld = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/ld.lld");
+        File ndkLd = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/ld");
+        File ndkLld = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/lld");
+        File ndkStrip = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip");
+
+        File[] allTargets = new File[]{ndkMake, ndkClangPp, ndkClang, ndkClang20, ndkLdLld, ndkLd, ndkLld, ndkStrip};
+        for (File f : allTargets) {
+            f.getParentFile().mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(x86Elf); }
+        }
+        for (String name : new String[]{"make", "clang", "clang++", "ld.lld", "lld", "llvm-strip"}) {
+            ProjectManagerAndScaffolder.writeText(new File(fakeNativeBin, name), "#!/bin/sh\nexit 0\n");
+        }
+
+        int bridged = ApkBuildOrchestrator.RealTermuxGradleCompiler.bridgeArm64SdkAndNdkTools(
+            fakeSdk, fakeNativeBin, "/bin/sh", null);
+        assertEquals(8, bridged);
+
+        for (File f : allTargets) {
+            assertFalse("Expected bridged wrapper (not x86_64 ELF) for " + f.getName(),
+                ApkBuildOrchestrator.RealTermuxGradleCompiler.isX86_64Elf(f));
+            assertTrue("Expected .x86_64.bak backup for " + f.getName(),
+                new File(f.getParentFile(), f.getName() + ".x86_64.bak").isFile());
+        }
+
+        // Verify GNU make wrapper points to native make
+        String makeWrapper = BuildRequirementDetector.readFileQuietly(ndkMake);
+        assertTrue(makeWrapper.contains(new File(fakeNativeBin, "make").getAbsolutePath()));
+
+        // Verify clang/clang++/clang-20 wrappers support C/C++ basename dispatch & -Qunused-arguments
+        String clangWrapper = BuildRequirementDetector.readFileQuietly(ndkClang20);
+        assertTrue(clangWrapper.contains("*++*"));
+        assertTrue(clangWrapper.contains("-Qunused-arguments"));
+        assertTrue(clangWrapper.contains("clang++"));
+
+        // Verify ld.lld and ld delegate to native ld.lld (preserving ELF linker flavor)
+        String ldLldWrapper = BuildRequirementDetector.readFileQuietly(ndkLdLld);
+        String ldWrapper = BuildRequirementDetector.readFileQuietly(ndkLd);
+        assertTrue(ldLldWrapper.contains(new File(fakeNativeBin, "ld.lld").getAbsolutePath()));
+        assertTrue(ldWrapper.contains(new File(fakeNativeBin, "ld.lld").getAbsolutePath()));
+
+        // Second run must be idempotent (0 additional bridges)
+        int secondRun = ApkBuildOrchestrator.RealTermuxGradleCompiler.bridgeArm64SdkAndNdkTools(
+            fakeSdk, fakeNativeBin, "/bin/sh", null);
+        assertEquals(0, secondRun);
+    }
+
+    @Test
+    public void test28_bridgeArm64NdkLlvmPython3AndV2ClangResourceDirUpgrade() throws Exception {
+        File fakeSdk = new File(mTempRoot, "fake_sdk_ndk29_v2");
+        File fakeNativeBin = new File(mTempRoot, "fake_termux_bin_ndk29_v2");
+        byte[] x86Elf = new byte[24];
+        x86Elf[0] = 0x7f; x86Elf[1] = 0x45; x86Elf[2] = 0x4c; x86Elf[3] = 0x46;
+        x86Elf[18] = 62; x86Elf[19] = 0;
+
+        // 1. Setup x86_64 NDK LLVM embedded python3 + an existing V1 clang wrapper with .x86_64.bak
+        File ndkLlvmPy3 = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/python3/bin/python3");
+        File ndkLlvmPy311 = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/python3/bin/python3.11");
+        File ndkClang = new File(fakeSdk, "ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin/clang");
+        File ndkClangBak = new File(ndkClang.getParentFile(), "clang.x86_64.bak");
+
+        for (File f : new File[]{ndkLlvmPy3, ndkLlvmPy311, ndkClangBak}) {
+            f.getParentFile().mkdirs();
+            try (FileOutputStream fos = new FileOutputStream(f)) { fos.write(x86Elf); }
+        }
+        // Simulate earlier fix48 V3 clang wrapper (lacks APKBUILDER_NDK_CLANG_BRIDGE_V4)
+        ProjectManagerAndScaffolder.writeText(ndkClang, "#!/bin/sh\n# APKBUILDER_NDK_CLANG_BRIDGE_V3\nexec /usr/bin/clang -Qunused-arguments \"$@\"\n");
+
+        for (String name : new String[]{"python3", "clang", "clang++"}) {
+            ProjectManagerAndScaffolder.writeText(new File(fakeNativeBin, name), "#!/bin/sh\nexit 0\n");
+        }
+
+        assertTrue(ApkBuildOrchestrator.RealTermuxGradleCompiler.needsClangBridgeUpgrade(ndkClang));
+        int bridged = ApkBuildOrchestrator.RealTermuxGradleCompiler.bridgeArm64SdkAndNdkTools(
+            fakeSdk, fakeNativeBin, "/bin/sh", null);
+        assertEquals(3, bridged); // python3, python3.11, and upgraded V1 -> V2 clang
+
+        assertFalse(ApkBuildOrchestrator.RealTermuxGradleCompiler.isX86_64Elf(ndkLlvmPy3));
+        assertFalse(ApkBuildOrchestrator.RealTermuxGradleCompiler.isX86_64Elf(ndkLlvmPy311));
+        assertTrue(BuildRequirementDetector.readFileQuietly(ndkLlvmPy3).contains(new File(fakeNativeBin, "python3").getAbsolutePath()));
+
+        String v4Clang = BuildRequirementDetector.readFileQuietly(ndkClang);
+        assertTrue(v4Clang.contains("# APKBUILDER_NDK_CLANG_BRIDGE_V4"));
+        assertTrue(v4Clang.contains("--sysroot=$NDK_SYSROOT"));
+        assertTrue(v4Clang.contains("API_LIB_DIR"));
+        assertTrue(v4Clang.contains("-static-libstdc++"));
+        assertTrue(v4Clang.contains("-nostdlib++"));
+        assertTrue(v4Clang.contains("libc++_static.a"));
+        assertTrue(v4Clang.contains("libc++abi.a"));
+        assertTrue(v4Clang.contains("-resource-dir="));
+        assertTrue(v4Clang.contains("-print-runtime-dir"));
+        assertTrue(v4Clang.contains("libclang_rt.builtins-${RT_ARCH}-android.a"));
+        assertTrue(v4Clang.contains("libatomic.a"));
+        assertTrue(v4Clang.contains("libunwind.a"));
+        assertFalse(ApkBuildOrchestrator.RealTermuxGradleCompiler.needsClangBridgeUpgrade(ndkClang));
+
+        // Repeat run is idempotent
+        assertEquals(0, ApkBuildOrchestrator.RealTermuxGradleCompiler.bridgeArm64SdkAndNdkTools(
+            fakeSdk, fakeNativeBin, "/bin/sh", null));
+    }
+
+    @Test
+    public void test29_buildScriptAutoDetectionTrustExecutionAndMultiPathHarvest() throws Exception {
+        JSONObject proj = mProjects.createProject("user_bs", "ScriptedApp", "com.test.scripted", "kotlin", "xml", "kotlin_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+
+        // 1. Add a CRLF root build script, a pre-build hook, a Makefile, and a CI workflow hint
+        String crlfScript = "#!/bin/bash\r\n"
+            + "# Simulated custom build script with CRLF + risk patterns\r\n"
+            + "if [ \"$1\" = \"--release\" ]; then echo release; fi\r\n"
+            + "jq --version >/dev/null 2>&1 || true\r\n"
+            + "./gradlew :app:assembleDebug\r\n"
+            + "mkdir -p dist\r\n"
+            + "printf 'PK\\x03\\x04fakeapk' > dist/custom-out.apk\r\n"
+            + "echo \"APK_OUTPUT=dist/custom-out.apk\"\r\n";
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "build-apk.sh"), crlfScript);
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "scripts/prep-assets.sh"),
+            "#!/bin/sh\ncurl -s https://example.com/data.bin -o assets.bin\n");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "Makefile"),
+            "apk:\n\t./gradlew assembleDebug\n");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, ".github/workflows/build.yml"),
+            "jobs:\n  build:\n    steps:\n      - run: ./gradlew :app:assembleDebug -PcustomFlag=1\n");
+
+        File fakeBin = new File(mTempRoot, "fake_bs_bin");
+        fakeBin.mkdirs();
+        ProjectManagerAndScaffolder.writeText(new File(fakeBin, "curl"), "#!/bin/sh\nexit 0\n");
+
+        JSONObject summary = BuildScriptManager.buildDetectionSummary(projDir, "release", "apk", fakeBin);
+        assertTrue(summary.getBoolean("ok"));
+        assertTrue(summary.getBoolean("has_scripts"));
+        assertEquals("build-apk.sh", summary.getString("recommended_script"));
+        assertEquals("gradle", summary.getString("effective_mode")); // never auto-enabled before trust!
+        assertFalse(summary.getBoolean("active_script_trusted"));
+        assertEquals(1, summary.getJSONArray("ci_hints").length());
+
+        org.json.JSONArray scripts = summary.getJSONArray("scripts");
+        assertTrue("Expected root script + subdir hook + Makefile", scripts.length() >= 3);
+        JSONObject mainSc = scripts.getJSONObject(0);
+        assertEquals("build-apk.sh", mainSc.getString("path"));
+        assertEquals("FULL_BUILD", mainSc.getString("role"));
+        assertTrue(mainSc.getBoolean("has_crlf"));
+        assertTrue(mainSc.getBoolean("calls_gradle"));
+        assertEquals("--release", mainSc.getString("suggested_args"));
+        assertTrue("Expected missing jq tool warning", mainSc.getJSONArray("missing_tools").toString().contains("jq"));
+
+        // 2. Untrusted script must be rejected before execution
+        try {
+            BuildScriptManager.verifyTrustedScriptOrThrow(projDir, "build-apk.sh");
+            fail("Expected SecurityException for unapproved build script");
+        } catch (SecurityException expected) {
+            // expected
+        }
+
+        // 3. Trust & pin SHA-256 hash
+        JSONObject trustedSummary = BuildScriptManager.trustAndConfigureScript(
+            projDir, "build-apk.sh", "script", "--debug", true);
+        assertEquals("script", trustedSummary.getString("effective_mode"));
+        assertTrue(trustedSummary.getBoolean("active_script_trusted"));
+        assertNotNull(BuildScriptManager.verifyTrustedScriptOrThrow(projDir, "build-apk.sh"));
+
+        // 4. Modifying the script invalidates the pinned hash immediately!
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "build-apk.sh"), crlfScript + "# modified\r\n");
+        JSONObject modSummary = BuildScriptManager.buildDetectionSummary(projDir, "debug", "apk", fakeBin);
+        assertFalse(modSummary.getBoolean("active_script_trusted"));
+        assertEquals("gradle", modSummary.getString("effective_mode"));
+        assertTrue(modSummary.getJSONArray("scripts").getJSONObject(0).getBoolean("hash_changed"));
+        try {
+            BuildScriptManager.verifyTrustedScriptOrThrow(projDir, "build-apk.sh");
+            fail("Expected SecurityException after build script content changed");
+        } catch (SecurityException expected) {
+            // expected
+        }
+
+        // 5. Re-approve and verify CRLF-normalized execution + multi-path APK harvesting
+        File runnableScript = new File(projDir, "build-custom.sh");
+        ProjectManagerAndScaffolder.writeText(runnableScript,
+            "#!/bin/sh\r\nmkdir -p dist\r\nprintf 'FAKE_APK_DATA' > dist/my-custom.apk\r\necho APK_OUTPUT=dist/my-custom.apk\r\n");
+        BuildScriptManager.trustAndConfigureScript(projDir, "build-custom.sh", "script", "", true);
+        long startMs = System.currentTimeMillis();
+        BuildScriptManager.PreparedScriptCommand prepared = BuildScriptManager.prepareScriptCommand(
+            projDir, runnableScript, "", fakeBin);
+        try {
+            Process p = new ProcessBuilder(prepared.command).directory(projDir).redirectErrorStream(true).start();
+            StringBuilder outBuf = new StringBuilder();
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()))) {
+                String ln;
+                while ((ln = br.readLine()) != null) outBuf.append(ln).append('\n');
+            }
+            assertEquals(0, p.waitFor());
+            File harvested = BuildScriptManager.harvestBuiltArtifact(projDir, "apk", startMs, outBuf.toString());
+            assertNotNull("Expected custom dist/my-custom.apk to be harvested", harvested);
+            assertEquals("my-custom.apk", harvested.getName());
+        } finally {
+            prepared.cleanup();
+        }
+    }
+
+    @Test
+    public void test30_zeroInstallApkSandboxHelpersComposeAndDiskApkDiscovery() throws Exception {
+        // 1. Verify launcher & class name normalization
+        assertEquals("com.demo.app.MainActivity",
+            ApkSandboxRuntime.normalizeClassName("com.demo.app", ".MainActivity"));
+        assertEquals("com.demo.app.ui.HomeActivity",
+            ApkSandboxRuntime.normalizeClassName("com.demo.app", ".ui.HomeActivity"));
+        assertEquals("com.other.SplashActivity",
+            ApkSandboxRuntime.normalizeClassName("com.demo.app", "com.other.SplashActivity"));
+        assertEquals("com.demo.app.MainActivity",
+            ApkSandboxRuntime.resolveLauncherActivityClass("com.demo.app", ".MainActivity",
+                java.util.Arrays.asList("com.demo.app.MainActivity", "com.demo.app.SecondActivity")));
+
+        // 2. Verify native .so extraction from an APK zip
+        File fakeApk = new File(mTempRoot, "sandbox_test.apk");
+        try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(new FileOutputStream(fakeApk))) {
+            zos.putNextEntry(new java.util.zip.ZipEntry("lib/arm64-v8a/libdemo.so"));
+            zos.write(new byte[]{0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0});
+            zos.closeEntry();
+            zos.putNextEntry(new java.util.zip.ZipEntry("lib/armeabi-v7a/libdemo.so"));
+            zos.write(new byte[]{0x7f, 0x45, 0x4c, 0x46, 1, 1, 1, 0});
+            zos.closeEntry();
+        }
+        File nativeOut = new File(mTempRoot, "sandbox_native_out");
+        nativeOut.mkdirs();
+        int extracted = ApkSandboxRuntime.extractNativeLibs(fakeApk, nativeOut);
+        assertEquals(1, extracted);
+        assertTrue(new File(nativeOut, "libdemo.so").isFile());
+
+        // 3. Verify sandbox runtime log ring buffer
+        ApkSandboxRuntime.clearLogs("proj_sb_test");
+        ApkSandboxRuntime.appendLog("proj_sb_test", "SANDBOX", "Launched MainActivity without install");
+        assertTrue(ApkSandboxRuntime.getLogs("proj_sb_test").contains("Launched MainActivity without install"));
+
+        // 4. Verify Compose detection & disk APK discovery even when not registered in DB artifacts
+        JSONObject proj = mProjects.createProject("user_sb", "ComposeLiveApp", "com.demo.composelive", "kotlin", "compose", "compose_app", null);
+        File projDir = new File(proj.getString("source_location"));
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/java/com/demo/composelive/HomeScreen.kt"),
+            "package com.demo.composelive\nimport androidx.compose.runtime.Composable\n@Composable\nfun HomeScreen() {}\n");
+        File outApk = new File(projDir, "app/build/outputs/apk/debug/app-debug.apk");
+        outApk.getParentFile().mkdirs();
+        ProjectManagerAndScaffolder.writeText(outApk, "FAKE_COMPILED_APK");
+
+        LiveAppPreviewManager mgr = new LiveAppPreviewManager(mCtx, mDb);
+        JSONObject state = mgr.buildLivePreviewState("user_sb", proj);
+        assertTrue(state.getBoolean("uses_compose"));
+        assertTrue(state.getJSONArray("compose_screens").toString().contains("HomeScreen"));
+        assertTrue("Expected disk APK in app/build/outputs/apk/debug/ to be discovered", state.getBoolean("has_built_apk"));
+        assertTrue(state.getBoolean("sandbox_ready"));
+
+        // 5. Verify Hidden API unlocker returns a valid mode without throwing
+        String unlockMode = ApkSandboxRuntime.ensureHiddenApiExemptions("proj_sb_test");
+        assertNotNull(unlockMode);
+        assertFalse(unlockMode.isEmpty());
+
+        // 6. Verify host self-recursion detection
+        ApkSandboxRuntime.SandboxSession dummySess = new ApkSandboxRuntime.SandboxSession(
+            "p", "k", "com.termux", "Termux", fakeApk, nativeOut, nativeOut, nativeOut, nativeOut,
+            null, null, null, null, null, "com.termux.app.apkbuilder.ApkBuilderActivity",
+            java.util.Collections.emptyList(), new java.util.LinkedHashMap<>());
+        assertTrue(ApkSandboxRuntime.isHostSelfRecursiveActivity(mCtx, dummySess, ".app.apkbuilder.ApkBuilderActivity"));
+        assertTrue(ApkSandboxRuntime.isHostSelfRecursiveActivity(mCtx, dummySess, "com.termux.app.apkbuilder.NativeLivePreviewActivity"));
+        assertFalse(ApkSandboxRuntime.isHostSelfRecursiveActivity(mCtx, dummySess, ".MainActivity"));
+    }
+
+    @Test
+    public void test31_inlineSandboxNineSixteenBoundsProjectionAndScrollClipping() {
+        // Standard 9:16 phone viewport (324 x 576 CSS px) at 3x density fully visible
+        ApkBuilderActivity.ProjectedBounds full = ApkBuilderActivity.projectCssBoundsToPixels(
+            18f, 120f, 324f, 576f, 56f, 780f, 3.0f);
+        assertTrue(full.visibleInClip);
+        assertEquals(54, full.leftPx);
+        assertEquals(360, full.topPx);
+        assertEquals(972, full.widthPx);
+        assertEquals(1728, full.heightPx);
+        org.junit.Assert.assertNull(full.clipRect);
+        // Verify exact 9:16 ratio (972 / 1728 == 9 / 16)
+        assertEquals(972 * 16, 1728 * 9);
+
+        // Partially scrolled under topbar (top=-40 CSS, clipTop=56 CSS) -> clips top 96*3=288px cleanly
+        ApkBuilderActivity.ProjectedBounds clipped = ApkBuilderActivity.projectCssBoundsToPixels(
+            18f, -40f, 324f, 576f, 56f, 780f, 3.0f);
+        assertTrue(clipped.visibleInClip);
+        assertNotNull(clipped.clipRect);
+        assertEquals(288, clipped.clipRect.top);
+        assertEquals(1728, clipped.clipRect.bottom);
+
+        // Scrolled completely off-screen -> hidden cleanly
+        ApkBuilderActivity.ProjectedBounds offscreen = ApkBuilderActivity.projectCssBoundsToPixels(
+            18f, -700f, 324f, 576f, 56f, 780f, 3.0f);
+        assertFalse(offscreen.visibleInClip);
+    }
+
+    @Test
+    public void test32_fix58AntiFreezeGuardsIframeExclusionAndFreezeCircuitBreaker() throws Exception {
+        // 1. LiveAppPreviewManager must exclude assets/apk_builder_studio/*.html to prevent recursive Studio iframes
+        JSONObject proj = mProjects.createProject("user_f58", "TermuxLikeProj", "com.termux", "java", "xml", "java_xml", null);
+        File projDir = new File(proj.getString("source_location"));
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/assets/apk_builder_studio/index.html"), "<html>studio</html>");
+        ProjectManagerAndScaffolder.writeText(new File(projDir, "app/src/main/assets/user_page.html"), "<html>user</html>");
+
+        LiveAppPreviewManager mgr = new LiveAppPreviewManager(mCtx, mDb);
+        JSONObject state = mgr.buildLivePreviewState("user_f58", proj);
+        String webEntriesStr = state.getJSONArray("web_entries").toString();
+        assertFalse("Must exclude apk_builder_studio/index.html", webEntriesStr.contains("apk_builder_studio"));
+        assertTrue("Must keep real user HTML assets", webEntriesStr.contains("user_page.html"));
+
+        // 2. Verify Freeze-Breadcrumb Circuit Breaker lifecycle
+        String fp = "/fake/app-debug.apk:12345:999999";
+        ApkSandboxRuntime.clearInlineBlocklist(mCtx);
+        assertFalse(ApkSandboxRuntime.isInlineBlocked(mCtx, fp));
+        ApkSandboxRuntime.markInlineMountPending(mCtx, fp);
+        // Simulate process killed while pending -> reconcile promotes to blocklist!
+        assertEquals(fp, ApkSandboxRuntime.reconcilePreviousFreezeBreadcrumb(mCtx));
+        assertTrue(ApkSandboxRuntime.isInlineBlocked(mCtx, fp));
+        // Clearing blocklist restores normal inline execution
+        ApkSandboxRuntime.clearInlineBlocklist(mCtx);
+        assertFalse(ApkSandboxRuntime.isInlineBlocked(mCtx, fp));
+
+        // 3. Verify same-package isolation check
+        File fakeApk = new File(mTempRoot, "same_pkg.apk");
+        ProjectManagerAndScaffolder.writeText(fakeApk, "FAKE");
+        ApkSandboxRuntime.SandboxSession samePkgSess = new ApkSandboxRuntime.SandboxSession(
+            "p", "k", mCtx.getPackageName(), "Host", fakeApk, mTempRoot, mTempRoot, mTempRoot, mTempRoot,
+            null, null, null, null, null, mCtx.getPackageName() + ".MainActivity",
+            java.util.Collections.emptyList(), new java.util.LinkedHashMap<>());
+        assertTrue(ApkSandboxRuntime.isSamePackageAsHost(mCtx, samePkgSess));
+    }
+
+    @Test
+    public void test33_fix60ZeroInstallDebugApkParityHelpers() throws Exception {
+        // 1. Verify Debug APK is prioritized over Release APK when both exist on disk
+        JSONObject proj = mProjects.createProject("user_f60", "DebugParityApp", "com.demo.parity", "kotlin", "compose", "compose_app", null);
+        File projDir = new File(proj.getString("source_location"));
+        File relApk = new File(projDir, "app/build/outputs/apk/release/app-release.apk");
+        File dbgApk = new File(projDir, "app/build/outputs/apk/debug/app-debug.apk");
+        relApk.getParentFile().mkdirs();
+        dbgApk.getParentFile().mkdirs();
+        ProjectManagerAndScaffolder.writeText(relApk, "FAKE_RELEASE");
+        ProjectManagerAndScaffolder.writeText(dbgApk, "FAKE_DEBUG");
+
+        File chosen = LiveAppPreviewManager.findLatestApkOnDisk(mDb, "user_f60", proj.getString("id"), projDir);
+        assertNotNull(chosen);
+        assertEquals("app-debug.apk", chosen.getName());
+
+        // 2. Verify ViewTree keyed tag transfer copies Lifecycle/ViewModel/Compose tags from DecorView -> contentView
+        android.widget.FrameLayout fakeDecor = new android.widget.FrameLayout(mCtx);
+        android.widget.FrameLayout fakeContent = new android.widget.FrameLayout(mCtx);
+        int tagA = 0x7f0a0001;
+        int tagB = 0x7f0a0002;
+        fakeDecor.setTag(tagA, "MockLifecycleOwner");
+        fakeDecor.setTag(tagB, "MockComposeRecomposer");
+        int copied = ApkSandboxRuntime.transferViewTreeTags(fakeDecor, fakeContent);
+        assertEquals(2, copied);
+        assertEquals("MockLifecycleOwner", fakeContent.getTag(tagA));
+        assertEquals("MockComposeRecomposer", fakeContent.getTag(tagB));
+
+        // 3. Verify GuestPluginContext isolated file/database/external dirs stay inside sandboxDataDir
+        File sbData = new File(mTempRoot, "sb_parity_data");
+        File sbFiles = new File(sbData, "files");
+        File sbCache = new File(sbData, "cache");
+        sbFiles.mkdirs();
+        sbCache.mkdirs();
+        ApkSandboxRuntime.SandboxSession sess = new ApkSandboxRuntime.SandboxSession(
+            "p60", "k60", "com.demo.parity", "ParityApp", dbgApk, mTempRoot, sbData, sbFiles, sbCache,
+            null, null, mCtx.getResources(), mCtx.getAssets(), mCtx.getClassLoader(),
+            "com.demo.parity.MainActivity", java.util.Collections.singletonList("com.demo.parity.MainActivity"),
+            new java.util.LinkedHashMap<>());
+        ApkSandboxRuntime.GuestPluginContext gCtx = new ApkSandboxRuntime.GuestPluginContext(mCtx, sess, 0, null);
+        assertEquals(sbData, gCtx.getDataDir());
+        assertTrue(gCtx.getDatabasePath("notes.db").getAbsolutePath().startsWith(sbData.getAbsolutePath()));
+        assertTrue(gCtx.getExternalFilesDir("pics").getAbsolutePath().startsWith(sbData.getAbsolutePath()));
+        try (java.io.FileOutputStream fos = gCtx.openFileOutput("hello.txt", android.content.Context.MODE_PRIVATE)) {
+            fos.write("sandbox-ok".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        assertTrue(new File(sbFiles, "hello.txt").isFile());
+        assertTrue(gCtx.deleteFile("hello.txt"));
+        assertFalse(new File(sbFiles, "hello.txt").exists());
+    }
+
+    @Test
+    public void test34_fix61SelfPreviewDepthGuardAndGuestServerCleanup() {
+        assertEquals("apkbuilder_sandbox_depth", ApkSandboxRuntime.EXTRA_SANDBOX_DEPTH);
+        // Host ClassLoader must never be stopped by stopGuestLocalServerIfLoaded()
+        ApkSandboxRuntime.stopGuestLocalServerIfLoaded(ApkSandboxRuntime.class.getClassLoader());
+        ApkSandboxRuntime.stopGuestLocalServerIfLoaded(null);
+    }
 }

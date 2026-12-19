@@ -3,7 +3,12 @@ package com.termux.app;
 import com.termux.api.TermuxAPIApplication;
 import com.termux.app.apkbuilder.GlobalResourceCacheManager;
 import com.termux.x11.LorieApp;
+import android.app.Application;
 import android.content.Context;
+import android.os.Build;
+import android.webkit.WebView;
+import java.io.BufferedReader;
+import java.io.FileReader;
 
 import com.termux.BuildConfig;
 import com.termux.shared.errors.Error;
@@ -24,6 +29,21 @@ public class TermuxApplication extends LorieApp {
     private static final String LOG_TAG = "TermuxApplication";
 
     public void onCreate() {
+        String procName = resolveCurrentProcessName();
+        if (procName != null && procName.endsWith(":preview_sandbox")) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                try {
+                    WebView.setDataDirectorySuffix("preview_sandbox");
+                } catch (Throwable ignored) {
+                }
+            }
+            try {
+                super.onCreate();
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
+
         super.onCreate();
 
         Context context = getApplicationContext();
@@ -85,6 +105,25 @@ public class TermuxApplication extends LorieApp {
                 Logger.logErrorExtended(LOG_TAG, "Hybrid APK Builder global cache init warning: " + e.getMessage());
             }
         }
+    }
+
+    private static String resolveCurrentProcessName() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                String name = Application.getProcessName();
+                if (name != null && !name.isEmpty()) return name;
+            } catch (Throwable ignored) {
+            }
+        }
+        try (BufferedReader br = new BufferedReader(new FileReader("/proc/self/cmdline"))) {
+            String raw = br.readLine();
+            if (raw != null) {
+                int nul = raw.indexOf('\0');
+                return (nul >= 0 ? raw.substring(0, nul) : raw).trim();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     public static void setLogConfig(Context context) {

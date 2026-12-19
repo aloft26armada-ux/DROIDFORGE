@@ -99,7 +99,9 @@ public final class ApkBuilderLocalServer {
     private final ApkSigningAndAnalyzerManager mSigning;
     private final ApkBuildOrchestrator mOrchestrator;
     private final AiAppAssistantEngine mAiEngine;
+    private final AiAgentOrchestrator mAiAgent;
     private final GitHubIntegrationManager mGitHub;
+    private final LiveAppPreviewManager mLivePreview;
 
     private final ExecutorService mClientPool = Executors.newCachedThreadPool();
     private final AtomicBoolean mRunning = new AtomicBoolean(false);
@@ -125,11 +127,15 @@ public final class ApkBuilderLocalServer {
         this.mProjects = new ProjectManagerAndScaffolder(context);
         this.mSigning = new ApkSigningAndAnalyzerManager(context);
         this.mOrchestrator = ApkBuildOrchestrator.getInstance(context);
-        this.mAiEngine = new AiAppAssistantEngine(mProjects, mCache);
+        File privateKeyDir = new File(context.getFilesDir(), "apkbuilder_private_keys");
+        this.mAiEngine = new AiAppAssistantEngine(context, mDb, mProjects, mCache,
+            privateKeyDir, new AiAppAssistantEngine.DefaultAiHttpClient());
+        this.mAiAgent = new AiAgentOrchestrator(context, mDb, mProjects, mAiEngine);
         this.mGitHub = new GitHubIntegrationManager(context, mDb, mProjects,
-            new File(context.getFilesDir(), "apkbuilder_private_keys"),
+            privateKeyDir,
             new GitHubIntegrationManager.DefaultGitHubHttpClient(),
             new GitHubIntegrationManager.DefaultNativeTermuxGitRunner(context));
+        this.mLivePreview = new LiveAppPreviewManager(context, mDb);
         applySavedSettings();
     }
 
@@ -241,6 +247,17 @@ public final class ApkBuilderLocalServer {
                 serveProjectZipDownload(rawOut, projId);
                 sock.close();
                 return;
+            }
+            if ("GET".equals(method) && path.startsWith("/api/projects/") && path.contains("/preview-asset/")) {
+                String rest = path.substring("/api/projects/".length());
+                int marker = rest.indexOf("/preview-asset/");
+                if (marker > 0) {
+                    String projId = rest.substring(0, marker);
+                    String relAsset = URLDecoder.decode(rest.substring(marker + "/preview-asset/".length()), "UTF-8");
+                    serveProjectPreviewAsset(rawOut, projId, relAsset);
+                    sock.close();
+                    return;
+                }
             }
 
             // Read request body
@@ -497,15 +514,64 @@ public final class ApkBuilderLocalServer {
                     JSONObject mf = BuildRequirementDetector.analyzeProject(projId, projDir, bType, fmt, mCache);
                     return new JSONObject().put("ok", true).put("manifest", mf);
                 }
+                if ("GET".equals(method) && "/build-scripts".equals(sub)) {
+                    String bType = query.getOrDefault("build_type", "debug");
+                    String fmt = query.getOrDefault("output_format", "apk");
+                    return BuildScriptManager.buildDetectionSummary(projDir, bType, fmt);
+                }
+                if ("POST".equals(method) && "/build-scripts/trust".equals(sub)) {
+                    return BuildScriptManager.trustAndConfigureScript(
+                        projDir,
+                        body.optString("script_path", ""),
+                        body.optString("mode", "script"),
+                        body.optString("script_args", ""),
+                        body.optBoolean("approve", true)
+                    );
+                }
+                if ("POST".equals(method) && "/build-scripts/revoke".equals(sub)) {
+                    return BuildScriptManager.revokeScriptTrust(projDir, body.optString("script_path", ""));
+                }
+                if ("GET".equals(method) && "/preview".equals(sub)) {
+                    return mLivePreview.buildLivePreviewState(ownerId, proj);
+                }
+                if ("GET".equals(method) && "/preview/logcat".equals(sub)) {
+                    String pkg = query.getOrDefault("package", proj.optString("package_name", ""));
+                    JSONObject logRes = mLivePreview.readDeviceLogcat(pkg, 120);
+                    String sbLogs = ApkSandboxRuntime.getLogs(projId);
+                    if (!sbLogs.isEmpty()) {
+                        logRes.put("sandbox_logs", sbLogs);
+                        logRes.put("logs", "=== ZERO-INSTALL SANDBOX LOGS ===\n" + sbLogs + "\n=== DEVICE LOGCAT ===\n" + logRes.optString("logs", ""));
+                    }
+                    return logRes;
+                }
+                if ("POST".equals(method) && "/preview/clear-sandbox".equals(sub)) {
+                    String pkg = body.optString("package_name", proj.optString("package_name", ""));
+                    ApkSandboxRuntime.invalidateProjectSession(projId);
+                    ApkSandboxRuntime.clearLogs(projId);
+                    ApkSandboxRuntime.clearInlineBlocklist(mContext);
+                    boolean cleared = ApkSandboxRuntime.clearSandboxData(mContext, pkg);
+                    return new JSONObject().put("ok", true).put("cleared", cleared);
+                }
+                if ("POST".equals(method) && "/preview/adb-install".equals(sub)) {
+                    return mLivePreview.tryAdbSilentInstallAndLaunch(ownerId, proj);
+                }
             }
 
             // Build Pipeline APIs
             if ("POST".equals(method) && "/api/builds".equals(path)) {
+                JSONObject buildOpts = null;
+                if (body.has("build_mode") || body.has("script_path") || body.has("script_args")) {
+                    buildOpts = new JSONObject();
+                    if (body.has("build_mode")) buildOpts.put("build_mode", body.optString("build_mode", "gradle"));
+                    if (body.has("script_path")) buildOpts.put("script_path", body.optString("script_path", ""));
+                    if (body.has("script_args")) buildOpts.put("script_args", body.optString("script_args", ""));
+                }
                 return mOrchestrator.startBuildAsync(
                     ownerId,
                     body.optString("project_id", ""),
                     body.optString("build_type", "debug"),
-                    body.optString("output_format", "apk")
+                    body.optString("output_format", "apk"),
+                    buildOpts
                 );
             }
             if ("GET".equals(method) && "/api/builds".equals(path)) {
@@ -519,6 +585,10 @@ public final class ApkBuilderLocalServer {
                     .put("active_builds", new JSONArray(mOrchestrator.getActiveBuildSnapshots()))
                     .put("service_running", ApkBuildForegroundService.isRunning())
                     .put("wake_lock_held", ApkBuildForegroundService.isWakeLockHeld());
+            }
+            if (("POST".equals(method) && "/api/builds/clear-history".equals(path))
+                    || ("DELETE".equals(method) && "/api/builds/history".equals(path))) {
+                return mOrchestrator.clearAllBuildHistoryAndArtifacts(ownerId, mSigning);
             }
             if (path.startsWith("/api/builds/")) {
                 String rest = path.substring("/api/builds/".length());
@@ -649,15 +719,85 @@ public final class ApkBuilderLocalServer {
                 return new JSONObject().put("ok", mDb.deleteSigningConfig(ksId, ownerId));
             }
 
-            // AI Assistant
+            // AI Assistant — Multi-Provider Config, Auto-Detect, Model Fetch & Coding/Fix Agent
+            if ("GET".equals(method) && "/api/ai/config".equals(path)) {
+                return mAiEngine.getPublicAiConfig(ownerId);
+            }
+            if ("POST".equals(method) && "/api/ai/config".equals(path)) {
+                return mAiEngine.saveAiConfig(ownerId, body);
+            }
+            if (("DELETE".equals(method) && "/api/ai/config".equals(path))
+                    || ("POST".equals(method) && "/api/ai/disconnect".equals(path))) {
+                return mAiEngine.disconnectAiConfig(ownerId);
+            }
+            if ("POST".equals(method) && "/api/ai/detect-models".equals(path)) {
+                return mAiEngine.detectAndFetchModels(ownerId, body);
+            }
+            if ("POST".equals(method) && "/api/ai/code".equals(path)) {
+                String bId = body.optString("build_job_id", "");
+                if (body.optString("build_log", "").isEmpty() && !bId.isEmpty()) {
+                    body.put("build_log", mOrchestrator.readBuildLog(bId));
+                }
+                return mAiEngine.runCodingAgent(ownerId, body);
+            }
+            if ("POST".equals(method) && "/api/ai/apply-patches".equals(path)) {
+                JSONArray patches = body.optJSONArray("patches");
+                return mAiEngine.applyPatches(
+                    ownerId,
+                    body.optString("project_id", ""),
+                    patches != null ? patches : new JSONArray()
+                );
+            }
+            if ("POST".equals(method) && "/api/ai/rollback-patches".equals(path)) {
+                return mAiEngine.rollbackPatches(ownerId, body.optString("patch_batch_id", ""));
+            }
+            // Claude Code-style Interactive Agentic Loop APIs
+            if ("GET".equals(method) && "/api/ai/agent/session".equals(path)) {
+                return mAiAgent.getOrCreateSessionState(
+                    ownerId,
+                    query.getOrDefault("session_id", ""),
+                    query.getOrDefault("project_id", "")
+                );
+            }
+            if ("POST".equals(method) && "/api/ai/agent/send".equals(path)) {
+                String bId = body.optString("build_job_id", "");
+                if (body.optString("build_log", "").isEmpty() && !bId.isEmpty()) {
+                    body.put("build_log", mOrchestrator.readBuildLog(bId));
+                }
+                return mAiAgent.startUserTurnAsync(ownerId, body);
+            }
+            if ("POST".equals(method) && "/api/ai/agent/approve".equals(path)) {
+                return mAiAgent.resolveApproval(
+                    ownerId,
+                    body.optString("session_id", ""),
+                    body.optString("approval_id", ""),
+                    body.optBoolean("approve", false)
+                );
+            }
+            if ("POST".equals(method) && "/api/ai/agent/cancel".equals(path)) {
+                return mAiAgent.cancelSession(ownerId, body.optString("session_id", ""));
+            }
+            if ("POST".equals(method) && "/api/ai/agent/rollback".equals(path)) {
+                return mAiAgent.rollbackTurnCheckpoint(
+                    ownerId,
+                    body.optString("session_id", ""),
+                    body.optString("patch_batch_id", "")
+                );
+            }
+            if ("POST".equals(method) && "/api/ai/agent/reset".equals(path)) {
+                return mAiAgent.resetSession(
+                    ownerId,
+                    body.optString("session_id", ""),
+                    body.optString("project_id", "")
+                );
+            }
             if ("POST".equals(method) && "/api/ai/generate".equals(path)) {
-                SharedPreferences sp = mContext.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE);
                 return mAiEngine.generateAppFromPrompt(
                     ownerId,
                     body.optString("prompt", ""),
                     body.optString("language", ""),
-                    sp.getString("gemini_api_key", ""),
-                    sp.getString("gemini_model", "gemini-2.5-flash")
+                    null,
+                    body.optString("model_id", "")
                 );
             }
             if ("POST".equals(method) && "/api/ai/diagnose".equals(path)) {
@@ -711,7 +851,16 @@ public final class ApkBuilderLocalServer {
                 if (body.has("build_timeout_sec")) ed.putLong("build_timeout_sec", Math.max(60L, body.optLong("build_timeout_sec", 1800L)));
                 if (body.has("gemini_model")) ed.putString("gemini_model", body.optString("gemini_model", "gemini-2.5-flash"));
                 if (body.has("gemini_api_key") && !body.optString("gemini_api_key").isEmpty()) {
-                    ed.putString("gemini_api_key", body.optString("gemini_api_key").trim());
+                    String legacyKey = body.optString("gemini_api_key").trim();
+                    ed.putString("gemini_api_key", legacyKey);
+                    try {
+                        mAiEngine.saveAiConfig(ownerId, new JSONObject()
+                            .put("provider", "auto")
+                            .put("api_key", legacyKey)
+                            .put("model_id", body.optString("gemini_model", ""))
+                            .put("fetch_models", true));
+                    } catch (Exception ignored) {
+                    }
                 }
                 ed.apply();
                 applySavedSettings();
@@ -817,6 +966,36 @@ public final class ApkBuilderLocalServer {
             return;
         }
         streamFileDownload(out, f, "application/vnd.android.package-archive");
+    }
+
+    private void serveProjectPreviewAsset(@NonNull OutputStream out, @NonNull String projectId, @NonNull String relAsset) throws IOException {
+        JSONObject proj = mDb.getProject(projectId, ApkBuilderDatabaseHelper.DEFAULT_OWNER_ID);
+        if (proj == null) {
+            writeResponse(out, 404, "Not Found", "text/plain", "Project not found".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        File projDir = new File(proj.optString("source_location", ""));
+        File assetFile = mLivePreview.resolvePreviewAssetFile(projDir, relAsset);
+        if (assetFile == null || !assetFile.isFile()) {
+            writeResponse(out, 404, "Not Found", "text/plain", "Preview asset not found".getBytes(StandardCharsets.UTF_8));
+            return;
+        }
+        String lower = assetFile.getName().toLowerCase(Locale.US);
+        String mime = lower.endsWith(".html") ? "text/html; charset=utf-8"
+            : (lower.endsWith(".css") ? "text/css; charset=utf-8"
+            : (lower.endsWith(".js") ? "application/javascript; charset=utf-8"
+            : (lower.endsWith(".json") ? "application/json; charset=utf-8"
+            : (lower.endsWith(".svg") ? "image/svg+xml"
+            : (lower.endsWith(".png") ? "image/png"
+            : (lower.endsWith(".jpg") || lower.endsWith(".jpeg") ? "image/jpeg"
+            : (lower.endsWith(".webp") ? "image/webp" : "application/octet-stream")))))));
+        try (FileInputStream fis = new FileInputStream(assetFile);
+             ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = fis.read(buf)) > 0) baos.write(buf, 0, n);
+            writeResponse(out, 200, "OK", mime, baos.toByteArray());
+        }
     }
 
     private void serveProjectZipDownload(@NonNull OutputStream out, @NonNull String projectId) throws IOException {

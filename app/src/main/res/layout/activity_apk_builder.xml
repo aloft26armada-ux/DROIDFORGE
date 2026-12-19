@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/apk_builder_root_container"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#000000"
@@ -9,5 +10,19 @@
         android:id="@+id/apk_builder_webview"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
+
+    <!-- Embedded 9:16 Zero-Install Live App Sandbox Container (expands cleanly to Full Screen) -->
+    <LinearLayout
+        android:id="@+id/apk_builder_inline_sandbox_host"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical"
+        android:background="#0F172A"
+        android:visibility="gone"
+        android:clickable="true"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:descendantFocusability="afterDescendants"
+        android:elevation="8dp" />
 
 </FrameLayout>

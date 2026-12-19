@@ -1,20 +1,25 @@
 /* Hybrid Android APK Builder Studio — Complete Frontend Controller */
-const COMPONENTS_19 = [
-  "Text", "Button", "Image", "TextInput", "PasswordField", "Card", "Container",
-  "Row", "Column", "List", "Toolbar", "NavigationBar", "Tabs", "Dialog",
-  "Switch", "Checkbox", "RadioButton", "ProgressIndicator", "WebView"
-];
-
 const State = {
   view: "dashboard",
   projects: [],
   activeProjectId: "",
   templates: [],
-  visualSchema: { version: 1, screens: [] },
-  activeScreenIdx: 0,
-  selectedCompIdx: -1,
-  undoStack: [],
-  redoStack: [],
+  lpData: null,
+  lpSelectedScreen: "",
+  lpDevicePreset: "phone",
+  lpLandscape: false,
+  lpAppLight: false,
+  lpAutoSync: true,
+  lpSyncTimer: null,
+  lpRuntimeEvents: [],
+  lpAutoLaunchSandboxAfterBuild: false,
+  lpInlineSandboxMounted: false,
+  lpInlineFullscreen: false,
+  lpInlineLastError: "",
+  lpInlineSyncRaf: 0,
+  lpLastSentRectKey: "",
+  lpLoadSeq: 0,
+  lpFetchInFlight: false,
   ideFiles: [],
   ideExpandedDirs: new Set(),
   sidebarOpen: false,
@@ -36,11 +41,29 @@ const State = {
   logWrap: true,
   logExpanded: false,
   latestWhatWentWrong: "",
+  buildScriptsSummary: null,
+  lastBuildUsedScript: false,
   expandedProjectConfigIds: new Set(),
   artifactsByBuildJobId: {},
   expandedHistoryDetailIds: new Set(),
   projectsTab: "list",
   ghTab: "config",
+  aiTab: "agent",
+  aiConfig: null,
+  aiModels: [],
+  aiSupportedProviders: [],
+  aiSessionId: "",
+  aiSessionTimeline: [],
+  aiSessionStatus: "IDLE",
+  aiPendingBuildLog: "",
+  aiPendingAttachedFiles: [],
+  aiAgentPollTimer: null,
+  aiOverlayOpen: false,
+  aiOverlayOpenedAt: 0,
+  aiOverlayExpanded: false,
+  aiFabUnreadCount: 0,
+  aiLastKnownTimelineLen: 0,
+  aiLastReloadedBatchId: "",
   ghConfig: null,
   ghRepos: [],
   ghRepoDetails: null,
@@ -60,13 +83,26 @@ const State = {
   cacheStats: {}
 };
 
-async function api(method, path, body) {
+async function api(method, path, body, timeoutMs = 0) {
   const opts = { method, headers: { "Content-Type": "application/json" } };
   if (body !== undefined && method !== "GET") opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({ ok: false, error: "Invalid JSON response" }));
-  if (!res.ok && data.ok === undefined) data.ok = false;
-  return data;
+  let ctrl = null;
+  let timer = null;
+  if (timeoutMs > 0 && typeof AbortController === "function") {
+    ctrl = new AbortController();
+    opts.signal = ctrl.signal;
+    timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  }
+  try {
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({ ok: false, error: "Invalid JSON response" }));
+    if (!res.ok && data.ok === undefined) data.ok = false;
+    return data;
+  } catch (e) {
+    return { ok: false, error: (e && e.name === "AbortError") ? "Request timed out" : String((e && e.message) || "Network error") };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function fmtBytes(b) {
@@ -164,7 +200,7 @@ const UI = {
     setIdeFilesDrawerOpen(false);
 
     const titles = {
-      dashboard: "Dashboard", projects: "Projects", visual: "Visual App Builder",
+      dashboard: "Dashboard", projects: "Projects", preview: "Live Real App Preview",
       editor: "Code Editor", build: "Build Center", resources: "Resource Manager",
       exports: "Keystores and Signing", templates: "Templates", ai: "AI Assistant", settings: "Settings"
     };
@@ -179,14 +215,47 @@ const UI = {
         refreshGithubStatusBadgeQuietly();
       }
     }
-    if (view === "visual") loadVisualBuilder();
+    if (view === "preview") {
+      loadLivePreview();
+    } else {
+      stopLivePreviewAutoSync();
+      hideInlineSandboxOverlay(false);
+    }
     if (view === "editor") loadFileExplorer();
     if (view === "build") loadBuildCenter();
     if (view === "resources") loadResourceManager();
     if (view === "exports") loadKeystoresAndSigning();
     if (view === "templates") loadTemplates();
+    if (view === "ai") {
+      setAiFloatingOverlayOpen(false);
+      loadAiWorkspace();
+    }
     if (view === "settings") {
       loadSettings();
+    }
+    updateAiChatHeadVisibility();
+  },
+  switchAiTab(tab) {
+    const valid = ["agent", "config", "diag", "gen"];
+    State.aiTab = valid.includes(tab) ? tab : "agent";
+    const map = {
+      agent: ["aiTabAgent", "aiPanelAgent"],
+      config: ["aiTabConfig", "aiPanelConfig"],
+      diag: ["aiTabDiag", "aiPanelDiag"],
+      gen: ["aiTabGen", "aiPanelGen"]
+    };
+    for (const [key, [btnId, panelId]] of Object.entries(map)) {
+      const active = key === State.aiTab;
+      const btn = document.getElementById(btnId);
+      const panel = document.getElementById(panelId);
+      if (btn) {
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+      }
+      if (panel) {
+        panel.style.display = active ? "block" : "none";
+        panel.classList.toggle("active", active);
+      }
     }
   },
   switchProjectsTab(tab) {
@@ -245,9 +314,11 @@ const UI = {
       UI.switchProjectsTab("list");
     }
     document.getElementById("createProjectModal").style.display = "grid";
+    syncInlineSandboxOverlayVisibility();
   },
   closeModal(id) {
     document.getElementById(id).style.display = "none";
+    syncInlineSandboxOverlayVisibility();
   }
 };
 
@@ -318,7 +389,18 @@ function connectSse() {
           viewBuildLogs(d.build_job_id, false);
         }
         if (d.state === "SUCCESS") {
-          toast("Build succeeded! APK/AAB is ready in Build Center History.");
+          const activeProj = getActiveProject();
+          if (activeProj && window.AndroidApkBuilder && typeof window.AndroidApkBuilder.invalidateInlineSandbox === "function") {
+            window.AndroidApkBuilder.invalidateInlineSandbox(activeProj.id);
+          }
+          State.lpAutoLaunchSandboxAfterBuild = false;
+          toast("Build succeeded! Auto-loading Live App Preview (9:16)...");
+          if (State.view === "preview") {
+            loadLivePreview(false, true);
+          } else {
+            // Automatically open Live Preview page & mount the freshly built APK in the 9:16 viewport!
+            UI.switchView("preview");
+          }
         }
       }
     });
@@ -339,6 +421,12 @@ function connectSse() {
       const d = JSON.parse(e.data);
       if (State.ghActivePushJobId && d.push_job_id === State.ghActivePushJobId) {
         renderGhPushProgress(d.phase, d.progress, d.message, d.files_done, d.files_total);
+      }
+    });
+    es.addEventListener("ai_agent_event", (e) => {
+      const d = JSON.parse(e.data);
+      if (State.aiSessionId && d.session_id === State.aiSessionId) {
+        handleLiveAiAgentEvent(d);
       }
     });
     es.onerror = () => {
@@ -492,7 +580,24 @@ async function loadProjects() {
   renderProjectsList();
 }
 
+function resetLivePreviewStateOnProjectSwitch() {
+  State.lpLoadSeq++;
+  State.lpFetchInFlight = false;
+  State.lpData = null;
+  State.lpSelectedScreen = "";
+  State.lpRuntimeEvents = [];
+  State.lpInlineSandboxMounted = false;
+  State.lpInlineFullscreen = false;
+  State.lpInlineLastError = "";
+  State.lpLastSentRectKey = "";
+  stopLivePreviewAutoSync();
+  hideInlineSandboxOverlay(true);
+}
+
 function selectProject(id) {
+  if (State.activeProjectId !== id) {
+    resetLivePreviewStateOnProjectSwitch();
+  }
   State.activeProjectId = id;
   State.activeFilePath = "";
   State.ideExpandedDirs = new Set();
@@ -517,162 +622,665 @@ async function deleteProject(id) {
 }
 
 // ============================================================================
-// 3. VISUAL APP BUILDER (19 COMPONENTS + UNDO/REDO + REAL XML/CODE SYNC)
+// 3. LIVE REAL APP PREVIEW (PHYSICAL DEVICE RUNTIME + INTERACTIVE STAGE)
 // ============================================================================
-function initVisualPalette() {
-  const list = document.getElementById("vbPaletteList");
-  list.innerHTML = COMPONENTS_19.map(type => `
-    <button class="palette-chip" draggable="true" data-comp-type="${type}" onclick="addVisualComponent('${type}')">${type}</button>
-  `).join("");
-  list.querySelectorAll(".palette-chip").forEach(ch => {
-    ch.addEventListener("dragstart", (e) => e.dataTransfer.setData("text/plain", ch.dataset.compType));
-  });
-  const canvas = document.getElementById("vbPhoneCanvas");
-  canvas.addEventListener("dragover", (e) => e.preventDefault());
-  canvas.addEventListener("drop", (e) => {
-    e.preventDefault();
-    const type = e.dataTransfer.getData("text/plain");
-    if (COMPONENTS_19.includes(type)) addVisualComponent(type);
+function stopLivePreviewAutoSync() {
+  if (State.lpSyncTimer) {
+    clearInterval(State.lpSyncTimer);
+    State.lpSyncTimer = null;
+  }
+}
+
+function ensureLivePreviewAutoSync() {
+  stopLivePreviewAutoSync();
+  if (!State.lpAutoSync || State.view !== "preview") return;
+  State.lpSyncTimer = setInterval(() => {
+    // Pause background polling while the native inline sandbox is actively running cleanly
+    if (State.view === "preview" && !document.hidden && !State.lpFetchInFlight && !State.lpInlineSandboxMounted) {
+      loadLivePreview(true);
+    }
+  }, 10000);
+}
+
+function logLivePreviewEvent(msg) {
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8);
+  State.lpRuntimeEvents.push(`[${ts}] ${msg}`);
+  if (State.lpRuntimeEvents.length > 80) State.lpRuntimeEvents.shift();
+  const pre = document.getElementById("lpRuntimeLogPre");
+  if (pre) {
+    pre.textContent = State.lpRuntimeEvents.join("\n");
+    pre.scrollTop = pre.scrollHeight;
+  }
+}
+
+function updateLivePreviewClock() {
+  const el = document.getElementById("lpClockTime");
+  if (!el) return;
+  const d = new Date();
+  el.textContent = String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+
+function applyLivePreviewFrameStyle() {
+  const frame = document.getElementById("lpDeviceFrame");
+  if (!frame) return;
+  frame.classList.remove("preset-phone", "preset-compact", "preset-tablet", "landscape", "app-light");
+  frame.classList.add("preset-" + (State.lpDevicePreset || "phone"));
+  if (State.lpLandscape) frame.classList.add("landscape");
+  if (State.lpAppLight) frame.classList.add("app-light");
+}
+
+function hasInlineSandboxBridge() {
+  return !!(window.AndroidApkBuilder && typeof window.AndroidApkBuilder.mountInlineSandbox === "function");
+}
+
+function isStudioOverlayBlockingPreview() {
+  if (State.view !== "preview") return true;
+  if (State.sidebarOpen || State.aiOverlayOpen || State.ideDrawerOpen) return true;
+  const modal = document.getElementById("createProjectModal");
+  if (modal && modal.style.display && modal.style.display !== "none") return true;
+  return false;
+}
+
+function computeInlineViewportRect() {
+  const vp = document.getElementById("lpAppViewport");
+  if (!vp) return null;
+  const r = vp.getBoundingClientRect();
+  const mainEl = document.getElementById("mainContent");
+  const mr = mainEl ? mainEl.getBoundingClientRect() : { top: 0, bottom: window.innerHeight };
+  return {
+    left: r.left,
+    top: r.top,
+    width: r.width,
+    height: r.height,
+    clipTop: Math.max(0, mr.top),
+    clipBottom: Math.min(window.innerHeight, mr.bottom)
+  };
+}
+
+function hideInlineSandboxOverlay(destroy = false) {
+  State.lpLastSentRectKey = "";
+  if (destroy) {
+    State.lpInlineSandboxMounted = false;
+    State.lpInlineFullscreen = false;
+  }
+  if (window.AndroidApkBuilder && typeof window.AndroidApkBuilder.hideInlineSandbox === "function") {
+    window.AndroidApkBuilder.hideInlineSandbox(!!destroy);
+  }
+}
+
+function syncInlineSandboxOverlayVisibility() {
+  if (!hasInlineSandboxBridge()) return;
+  if (isStudioOverlayBlockingPreview()) {
+    if (!State.lpInlineFullscreen && State.lpLastSentRectKey !== "HIDDEN") {
+      State.lpLastSentRectKey = "HIDDEN";
+      window.AndroidApkBuilder.hideInlineSandbox(false);
+    }
+    return;
+  }
+  const rect = computeInlineViewportRect();
+  if (!rect || rect.width < 10 || rect.height < 10) return;
+  const p = getActiveProject();
+  const matchesActiveProj = !!(p && State.lpData && State.lpData.project_id === p.id);
+  const shouldUseInline = !!(matchesActiveProj && State.lpData.has_built_apk && State.lpInlineSandboxMounted && !String(State.lpSelectedScreen || "").startsWith("web:"));
+  if (shouldUseInline) {
+    const key = [
+      Math.round(rect.left), Math.round(rect.top),
+      Math.round(rect.width), Math.round(rect.height),
+      Math.round(rect.clipTop), Math.round(rect.clipBottom)
+    ].join(",");
+    if (key === State.lpLastSentRectKey) return;
+    State.lpLastSentRectKey = key;
+    window.AndroidApkBuilder.updateInlineSandboxBounds(
+      rect.left, rect.top, rect.width, rect.height, rect.clipTop, rect.clipBottom, true
+    );
+  } else if (State.lpLastSentRectKey !== "HIDDEN") {
+    State.lpLastSentRectKey = "HIDDEN";
+    window.AndroidApkBuilder.hideInlineSandbox(false);
+  }
+}
+
+function scheduleInlineSandboxBoundsSync() {
+  if (State.lpInlineSyncRaf) return;
+  State.lpInlineSyncRaf = requestAnimationFrame(() => {
+    State.lpInlineSyncRaf = 0;
+    syncInlineSandboxOverlayVisibility();
   });
 }
 
-async function loadVisualBuilder() {
+window.__syncInlineSandboxRect = scheduleInlineSandboxBoundsSync;
+window.__onInlineSandboxState = (st) => {
+  if (!st) return;
+  State.lpInlineSandboxMounted = !!st.mounted;
+  State.lpInlineFullscreen = !!st.fullscreen;
+  State.lpInlineLastError = st.error || "";
+  const devPill = document.getElementById("lpDeviceInstallPill");
+  if (devPill) {
+    if (st.mounted && st.mode === "SANDBOX") {
+      devPill.textContent = `⚡ Live Running · ${st.activity || "App"}`;
+      devPill.className = "pill pill-green mono";
+    } else if (st.mounted && st.mode === "COMPILED_LAYOUT") {
+      devPill.textContent = "📦 Compiled 9:16 · Tap ⛶ for Full App";
+      devPill.className = "pill pill-amber mono";
+    } else if (st.mode === "ISOLATED_READY") {
+      devPill.textContent = "🛡 Isolated Sandbox Ready (Tap ⛶)";
+      devPill.className = "pill pill-blue mono";
+    } else if (st.mode === "DEPTH_LIMIT") {
+      devPill.textContent = "🔁 Live Preview Inside Preview";
+      devPill.className = "pill pill-blue mono";
+    } else if (st.error) {
+      devPill.textContent = "⚠ Sandbox Error";
+      devPill.className = "pill pill-red mono";
+    }
+  }
+  const fsBtn = document.getElementById("btnLpFullscreen");
+  if (fsBtn) {
+    fsBtn.textContent = State.lpInlineFullscreen ? "🗕 Exit Full Screen" : "⛶ Full Screen";
+  }
+  if (st.mode === "LOADING") {
+    const devPillEl = document.getElementById("lpDeviceInstallPill");
+    if (devPillEl) {
+      devPillEl.textContent = "⏳ Starting Sandbox...";
+      devPillEl.className = "pill pill-blue mono";
+    }
+    return;
+  }
+  if (st.mode === "DEPTH_LIMIT") {
+    const vp = document.getElementById("lpAppViewport");
+    if (vp) {
+      vp.innerHTML = `
+        <div class="lp-node-container" style="padding:20px;text-align:center;justify-content:center;height:100%;gap:10px">
+          <div class="lp-node-card" style="padding:16px">
+            <div style="font-size:22px">🔁</div>
+            <div style="font-weight:700;margin-top:4px">Running Inside Live Preview</div>
+            <div class="muted" style="font-size:11.5px;margin-top:6px">You are interacting with the live self-previewed Studio. Nested preview-inside-preview is capped at 1 level to prevent infinite loops.</div>
+          </div>
+        </div>`;
+    }
+    return;
+  }
+  if (st.mode === "ISOLATED_READY") {
+    const vp = document.getElementById("lpAppViewport");
+    if (vp) {
+      vp.innerHTML = `
+        <div class="lp-node-container" style="padding:20px;text-align:center;justify-content:center;height:100%;gap:10px">
+          <div class="lp-node-card" style="padding:16px">
+            <div style="font-size:22px">🛡</div>
+            <div style="font-weight:700;margin-top:4px">${esc(st.activity || "App")}</div>
+            <div class="muted" style="font-size:11.5px;margin-top:6px">Runs safely inside an isolated Android sandbox process so Hybrid APK Studio stays responsive.</div>
+            <button type="button" class="lp-node-btn" style="margin-top:12px;width:100%" onclick="toggleInlineSandboxFullscreen()">⛶ Launch Isolated Full Screen</button>
+          </div>
+        </div>`;
+    }
+    return;
+  }
+  if (st.error) {
+    logLivePreviewEvent("Sandbox: " + st.error);
+    refreshLivePreviewLogcat();
+  } else if (st.mounted && st.activity) {
+    logLivePreviewEvent("Live Sandbox mounted: " + st.activity + " (9:16 inline)");
+  }
+};
+
+function autoMountInlineSandboxIfReady(forceReload = false) {
+  if (!hasInlineSandboxBridge()) return false;
+  if (isStudioOverlayBlockingPreview()) {
+    window.AndroidApkBuilder.hideInlineSandbox(false);
+    return false;
+  }
+  const p = getActiveProject();
+  const r = State.lpData;
+  if (!p || !r || !r.has_built_apk) {
+    hideInlineSandboxOverlay(true);
+    return false;
+  }
+  // If user explicitly picked a pure HTML asset, render inside iframe instead
+  if (String(State.lpSelectedScreen || "").startsWith("web:")) {
+    hideInlineSandboxOverlay(false);
+    return false;
+  }
+
+  requestAnimationFrame(() => {
+    if (isStudioOverlayBlockingPreview()) return;
+    const rect = computeInlineViewportRect();
+    if (!rect || rect.width < 10 || rect.height < 10) return;
+    const artId = r.latest_apk ? (r.latest_apk.id || "") : "";
+    let targetEntry = "";
+    if (String(State.lpSelectedScreen || "").startsWith("activity:")) {
+      targetEntry = State.lpSelectedScreen;
+    }
+    window.AndroidApkBuilder.mountInlineSandbox(
+      p.id, artId, targetEntry,
+      rect.left, rect.top, rect.width, rect.height,
+      rect.clipTop, rect.clipBottom, !!forceReload
+    );
+  });
+  return true;
+}
+
+async function loadLivePreview(silent = false, forceRemount = false) {
+  updateLivePreviewClock();
+  applyLivePreviewFrameStyle();
+  if (silent && State.lpFetchInFlight) return;
   const p = getActiveProject();
   if (!p) {
-    document.getElementById("vbPhoneCanvas").innerHTML = `<p class="muted">Create or select a project first.</p>`;
+    resetLivePreviewStateOnProjectSwitch();
+    document.getElementById("lpAppTitle").textContent = "Live Real App Preview";
+    document.getElementById("lpPackageSubtitle").textContent = "Create or select a project to preview and run natively on this device.";
+    document.getElementById("lpAppViewport").innerHTML = `<div class="muted" style="padding:28px;text-align:center">No project selected. Create or import an Android project first.</div>`;
     return;
   }
-  const r = await api("GET", `/api/projects/${p.id}/visual`);
-  if (r.ok && r.schema && r.schema.screens) {
-    State.visualSchema = r.schema;
-    State.activeScreenIdx = 0;
-    State.selectedCompIdx = -1;
-    State.undoStack = [];
-    State.redoStack = [];
-    renderVisualBuilder();
+
+  const switchingProject = !!(State.lpData && State.lpData.project_id && State.lpData.project_id !== p.id);
+  if (switchingProject) {
+    resetLivePreviewStateOnProjectSwitch();
   }
-}
-
-function pushUndo() {
-  State.undoStack.push(JSON.stringify(State.visualSchema));
-  if (State.undoStack.length > 30) State.undoStack.shift();
-  State.redoStack = [];
-}
-
-function getCurrentScreen() {
-  if (!State.visualSchema.screens || !State.visualSchema.screens.length) {
-    State.visualSchema.screens = [{ id: "screen_main", name: "MainActivity", layout_file: "activity_main.xml", components: [] }];
-  }
-  return State.visualSchema.screens[State.activeScreenIdx] || State.visualSchema.screens[0];
-}
-
-function addVisualComponent(type) {
-  pushUndo();
-  const scr = getCurrentScreen();
-  const idx = scr.components.length + 1;
-  scr.components.push({
-    id: type.toLowerCase() + "_" + idx,
-    type,
-    text: type + " " + idx,
-    width: "match_parent",
-    height: "wrap_content",
-    padding: 12,
-    marginBottom: 10
-  });
-  State.selectedCompIdx = scr.components.length - 1;
-  renderVisualBuilder();
-}
-
-function moveComponent(idx, delta) {
-  const scr = getCurrentScreen();
-  const next = idx + delta;
-  if (next < 0 || next >= scr.components.length) return;
-  pushUndo();
-  const tmp = scr.components[idx];
-  scr.components[idx] = scr.components[next];
-  scr.components[next] = tmp;
-  State.selectedCompIdx = next;
-  renderVisualBuilder();
-}
-
-function removeComponent(idx) {
-  pushUndo();
-  const scr = getCurrentScreen();
-  scr.components.splice(idx, 1);
-  State.selectedCompIdx = -1;
-  renderVisualBuilder();
-}
-
-function renderVisualBuilder() {
-  const screens = State.visualSchema.screens || [];
-  const sel = document.getElementById("vbScreenSelect");
-  sel.innerHTML = screens.map((s, i) => `<option value="${i}" ${i === State.activeScreenIdx ? "selected" : ""}>${esc(s.name)} (${esc(s.layout_file)})</option>`).join("");
-
-  const scr = getCurrentScreen();
-  document.getElementById("vbLayoutFileLabel").textContent = scr.layout_file || "activity_main.xml";
-
-  const canvas = document.getElementById("vbPhoneCanvas");
-  canvas.innerHTML = scr.components.map((c, i) => `
-    <div class="vb-node ${i === State.selectedCompIdx ? "selected" : ""}" onclick="selectVisualComp(${i})">
-      <div class="vb-node-type">${esc(c.type)} · #${esc(c.id)}</div>
-      <div style="margin-top:4px;font-size:13px">${esc(c.text)}</div>
-    </div>`).join("") || `<div class="muted" style="text-align:center;padding:30px">Drop or tap any of the 19 components to design your Android screen.</div>`;
-
-  const hier = document.getElementById("vbHierarchy");
-  hier.innerHTML = scr.components.map((c, i) => `
-    <div class="hier-item ${i === State.selectedCompIdx ? "selected" : ""}" onclick="selectVisualComp(${i})">
-      <span>${esc(c.type)} (${esc(c.id)})</span>
-      <span>
-        <button class="btn btn-ghost btn-xs" onclick="event.stopPropagation(); moveComponent(${i},-1)">↑</button>
-        <button class="btn btn-ghost btn-xs" onclick="event.stopPropagation(); moveComponent(${i},1)">↓</button>
-        <button class="btn btn-danger btn-xs" onclick="event.stopPropagation(); removeComponent(${i})">✕</button>
-      </span>
-    </div>`).join("");
-
-  const props = document.getElementById("vbPropsForm");
-  const comp = scr.components[State.selectedCompIdx];
-  if (!comp) {
-    props.innerHTML = `<p class="muted">Select a component to edit ID, text, width, height, and spacing.</p>`;
-  } else {
-    props.innerHTML = `
-      <div class="form-grid">
-        <div><label>View ID</label><input class="input" value="${esc(comp.id)}" onchange="updateCompProp('id', this.value)" /></div>
-        <div><label>Text / Hint / Title</label><input class="input" value="${esc(comp.text)}" onchange="updateCompProp('text', this.value)" /></div>
-        <div><label>Width</label><input class="input" value="${esc(comp.width)}" onchange="updateCompProp('width', this.value)" /></div>
-        <div><label>Height</label><input class="input" value="${esc(comp.height)}" onchange="updateCompProp('height', this.value)" /></div>
-        <div><label>Margin Bottom (dp)</label><input type="number" class="input" value="${comp.marginBottom || 10}" onchange="updateCompProp('marginBottom', Number(this.value))" /></div>
+  if (!silent && !State.lpData) {
+    hideInlineSandboxOverlay(false);
+    document.getElementById("lpAppTitle").textContent = p.name || "Loading Preview...";
+    document.getElementById("lpAppViewport").innerHTML = `
+      <div class="lp-node-container" style="padding:24px;text-align:center;justify-content:center;height:100%">
+        <div class="muted mono" style="font-size:11.5px">⏳ Loading ${esc(p.name || "project")} preview...</div>
       </div>`;
   }
-}
 
-function selectVisualComp(idx) {
-  State.selectedCompIdx = idx;
-  renderVisualBuilder();
-}
+  const seq = ++State.lpLoadSeq;
+  const reqProjId = p.id;
+  State.lpFetchInFlight = true;
+  let r = null;
+  try {
+    r = await api("GET", `/api/projects/${encodeURIComponent(reqProjId)}/preview`, undefined, 12000);
+  } finally {
+    if (seq === State.lpLoadSeq) State.lpFetchInFlight = false;
+  }
 
-function updateCompProp(key, val) {
-  pushUndo();
-  const comp = getCurrentScreen().components[State.selectedCompIdx];
-  if (comp) { comp[key] = val; renderVisualBuilder(); }
-}
-
-async function syncVisualToCode(overwriteApproved = false) {
-  const p = getActiveProject();
-  if (!p) return toast("Select a project first");
-  const r = await api("POST", `/api/projects/${p.id}/visual`, {
-    schema: State.visualSchema,
-    overwrite_approved: overwriteApproved
-  });
-  if (r.requires_approval) {
-    const files = (r.modified_files || []).join("\n");
-    if (confirm("Custom code was manually edited in:\n" + files + "\n\nOverwrite these files with Visual Builder output?")) {
-      return syncVisualToCode(true);
-    }
-    toast("Preserved custom user code");
+  // Discard stale responses if user switched projects or navigated away mid-fetch
+  if (seq !== State.lpLoadSeq || State.activeProjectId !== reqProjId || State.view !== "preview") {
     return;
   }
-  if (r.ok) toast("Generated real Android XML & Activity code (" + (r.generated_files || []).length + " files)");
-  else toast(r.error || "Sync failed");
+  if (!r || !r.ok) {
+    if (!silent) toast((r && r.error) || "Could not load Live Preview");
+    return;
+  }
+
+  const prevProjId = State.lpData ? State.lpData.project_id : "";
+  const prevMtime = State.lpData ? State.lpData.latest_source_mtime : 0;
+  const prevApkId = State.lpData && State.lpData.latest_apk ? (State.lpData.latest_apk.id + ":" + (State.lpData.latest_apk.file_mtime || 0)) : "";
+  const newApkId = r.latest_apk ? (r.latest_apk.id + ":" + (r.latest_apk.file_mtime || 0)) : "";
+  const projChanged = prevProjId !== reqProjId;
+  const apkChanged = projChanged || prevApkId !== newApkId;
+  const changed = forceRemount || !silent || !State.lpData || projChanged || prevMtime !== r.latest_source_mtime || apkChanged;
+
+  State.lpData = r;
+  renderLivePreviewChrome(r);
+  if (changed) {
+    renderLivePreviewScreenSelector(r);
+    renderLivePreviewViewport(forceRemount || apkChanged);
+  } else {
+    syncInlineSandboxOverlayVisibility();
+  }
+  ensureLivePreviewAutoSync();
+}
+
+function renderLivePreviewChrome(r) {
+  const inst = r.device_install || {};
+  const isInstalled = !!inst.installed;
+  const hasApk = !!r.has_built_apk;
+  const needsRebuild = !!r.needs_rebuild;
+
+  document.getElementById("lpAppTitle").textContent = r.app_label || r.project_name || "Android App";
+  document.getElementById("lpPackageSubtitle").textContent = `${r.package_name || "—"} · ${(r.layouts || []).length} layout(s) · ${(r.web_entries || []).length} HTML asset(s)`;
+  document.getElementById("lpDeviceModelLabel").textContent = r.device_model || "";
+
+  const apkPill = document.getElementById("lpApkStatusPill");
+  if (apkPill) {
+    if (!hasApk) {
+      apkPill.textContent = "APK Not Built";
+      apkPill.className = "pill pill-muted mono";
+    } else if (needsRebuild) {
+      apkPill.textContent = "Source Changed · Rebuild";
+      apkPill.className = "pill pill-amber mono";
+    } else {
+      apkPill.textContent = `APK Ready (${fmtBytes(r.latest_apk.file_size || 0)})`;
+      apkPill.className = "pill pill-green mono";
+    }
+  }
+
+  const devPill = document.getElementById("lpDeviceInstallPill");
+  if (devPill) {
+    if (hasApk) {
+      devPill.textContent = "Zero-Install Sandbox Ready ⚡";
+      devPill.className = "pill pill-green mono";
+    } else if (isInstalled) {
+      devPill.textContent = `Installed${inst.version_name ? (" v" + inst.version_name) : ""} ✓`;
+      devPill.className = "pill pill-green mono";
+    } else {
+      devPill.textContent = "Build Once to Run Sandbox";
+      devPill.className = "pill pill-blue mono";
+    }
+  }
+
+  const fsBtn = document.getElementById("btnLpFullscreen");
+  if (fsBtn) {
+    fsBtn.disabled = !hasApk;
+    fsBtn.textContent = State.lpInlineFullscreen ? "🗕 Exit Full Screen" : "⛶ Full Screen";
+  }
+
+  const primaryBtn = document.getElementById("btnLpInstallOrLaunch");
+  if (primaryBtn) {
+    if (isInstalled && !needsRebuild) {
+      primaryBtn.textContent = "🚀 Open Installed";
+    } else if (hasApk) {
+      primaryBtn.textContent = "📲 Install APK";
+    } else {
+      primaryBtn.textContent = "📲 Install";
+    }
+  }
+
+  if (r.sandbox_logs && r.sandbox_logs.trim()) {
+    const pre = document.getElementById("lpRuntimeLogPre");
+    if (pre && (!State.lpRuntimeEvents.length || pre.textContent.includes("Interact with the app"))) {
+      pre.textContent = r.sandbox_logs;
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }
+
+  const mf = r.manifest || {};
+  const acts = mf.activities || [];
+  const perms = mf.permissions || [];
+  const metaBox = document.getElementById("lpManifestMeta");
+  if (metaBox) {
+    metaBox.innerHTML = `
+      <div><strong>Package:</strong> <span class="mono">${esc(r.package_name || "—")}</span></div>
+      <div class="mt-8"><strong>Launcher:</strong> <span class="mono">${esc(mf.launcher_activity || "MainActivity")}</span> (${acts.length} activity/activities)</div>
+      <div class="mt-8"><strong>Permissions (${perms.length}):</strong> <span class="mono">${perms.length ? perms.slice(0, 6).map(x => esc(x.replace("android.permission.", ""))).join(", ") + (perms.length > 6 ? "…" : "") : "None"}</span></div>
+      ${r.latest_apk ? `<div class="mt-8"><strong>Latest APK:</strong> <span class="mono">${esc(r.latest_apk.file_name || r.latest_apk.id)}</span></div>` : ""}`;
+  }
+}
+
+function renderLivePreviewScreenSelector(r) {
+  const sel = document.getElementById("lpScreenSelect");
+  if (!sel) return;
+  const opts = [];
+  const mf = r.manifest || {};
+  if (r.has_built_apk && (mf.activities || []).length) {
+    for (const a of mf.activities) {
+      const shortName = String(a.name || "").split(".").pop() || a.name;
+      opts.push({ value: "activity:" + a.name, label: (a.launcher ? "⚡ " : "▶ ") + shortName + " (Live Sandbox)" });
+    }
+  }
+  for (const w of (r.web_entries || [])) {
+    opts.push({ value: "web:" + w.name, label: "🌐 " + w.name });
+  }
+  for (const l of (r.layouts || [])) {
+    opts.push({ value: "layout:" + l.name, label: "📄 " + l.name });
+  }
+  if (!opts.length) {
+    opts.push({ value: "", label: r.uses_compose ? "🎨 Jetpack Compose App" : "No screens detected" });
+  }
+  const hasCur = opts.some(o => o.value === State.lpSelectedScreen);
+  if (!hasCur) {
+    const mainLay = opts.find(o => o.value === "layout:activity_main.xml");
+    const mainWeb = opts.find(o => o.value.startsWith("web:"));
+    const mainAct = opts.find(o => o.value.startsWith("activity:"));
+    State.lpSelectedScreen = (mainAct || mainWeb || mainLay || opts[0]).value;
+  }
+  sel.innerHTML = opts.map(o => `<option value="${esc(o.value)}" ${o.value === State.lpSelectedScreen ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+}
+
+function renderLivePreviewViewport(forceRemount = false) {
+  const vp = document.getElementById("lpAppViewport");
+  if (!vp || !State.lpData) return;
+  const key = State.lpSelectedScreen || "";
+  const r = State.lpData;
+
+  if (key.startsWith("web:")) {
+    hideInlineSandboxOverlay(false);
+    const name = key.slice(4);
+    const entry = (r.web_entries || []).find(w => w.name === name);
+    if (entry) {
+      vp.innerHTML = `<iframe class="lp-webview-iframe" src="${esc(entry.url)}?t=${Date.now()}" sandbox="allow-scripts allow-same-origin allow-forms allow-modals"></iframe>`;
+      return;
+    }
+  }
+
+  // AUTOMATICALLY mount the real Zero-Install Live Sandbox directly inside this 9:16 viewport!
+  if (r.has_built_apk && hasInlineSandboxBridge()) {
+    vp.innerHTML = `
+      <div class="lp-node-container" style="padding:22px;text-align:center;justify-content:center;height:100%">
+        <div class="muted mono" style="font-size:11.5px">⚡ Loading live app in 9:16 sandbox...</div>
+      </div>`;
+    autoMountInlineSandboxIfReady(forceRemount);
+    return;
+  }
+
+  hideInlineSandboxOverlay(true);
+
+  if (key.startsWith("layout:")) {
+    const name = key.slice(7);
+    const lay = (r.layouts || []).find(l => l.name === name);
+    if (lay && lay.tree) {
+      const banner = `<div style="padding:8px 10px;background:rgba(251,191,36,0.12);border-bottom:1px solid var(--amber);display:flex;align-items:center;justify-content:space-between;gap:6px"><span style="font-size:11px">Pre-build 9:16 snapshot — build once to auto-run live</span><button type="button" class="btn btn-primary btn-xs" onclick="triggerLivePreviewBuildAndReload(true)">⚡ Build</button></div>`;
+      vp.innerHTML = banner + renderAndroidViewNodeHtml(lay.tree, 0);
+      return;
+    }
+  }
+
+  if (r.uses_compose) {
+    const screens = (r.compose_screens || []).slice(0, 8).map(c => `<span class="pill pill-blue mono" style="margin:2px">@Composable ${esc(c.name)}</span>`).join("");
+    vp.innerHTML = `
+      <div class="lp-node-container" style="padding:20px;text-align:center;gap:12px">
+        <div class="lp-node-card" style="padding:16px">
+          <div style="font-size:24px">🎨</div>
+          <div style="font-weight:700;margin-top:4px">Jetpack Compose Android App</div>
+          <div class="mt-8" style="display:flex;flex-wrap:wrap;justify-content:center">${screens}</div>
+          <button type="button" class="lp-node-btn" style="margin-top:14px;width:100%" onclick="triggerLivePreviewBuildAndReload(true)">⚡ Build Once to Auto-Load Live App</button>
+          <div class="muted" style="font-size:11px;margin-top:8px">After building, your Compose app automatically loads live inside this 9:16 frame without installing.</div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  vp.innerHTML = `<div class="muted" style="padding:28px;text-align:center">Build the project once — the live app will automatically load inside this 9:16 preview without installing.</div>`;
+}
+
+function toggleInlineSandboxFullscreen() {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  if (!State.lpData || !State.lpData.has_built_apk) {
+    return triggerLivePreviewBuildAndReload(true);
+  }
+  if (hasInlineSandboxBridge() && typeof window.AndroidApkBuilder.setInlineSandboxFullscreen === "function") {
+    if (!State.lpInlineSandboxMounted && !State.lpInlineFullscreen) {
+      autoMountInlineSandboxIfReady(false);
+    }
+    window.AndroidApkBuilder.setInlineSandboxFullscreen(!State.lpInlineFullscreen);
+  } else {
+    launchNativeLivePreviewOnDevice(false);
+  }
+}
+
+function renderAndroidViewNodeHtml(node, depth) {
+  if (!node) return "";
+  const tag = String(node.tag || "View");
+  const attrs = node.attrs || {};
+  const text = node.resolved_text || "";
+  const hint = node.resolved_hint || "";
+  const bg = node.resolved_bg || "";
+  const textColor = node.resolved_text_color || "";
+  const children = node.children || [];
+  const childHtml = children.map(c => renderAndroidViewNodeHtml(c, depth + 1)).join("");
+
+  const inlineStyleParts = [];
+  if (bg && (bg.startsWith("#") || bg === "transparent")) inlineStyleParts.push(`background:${bg}`);
+  if (textColor && textColor.startsWith("#")) inlineStyleParts.push(`color:${textColor}`);
+  const styleAttr = inlineStyleParts.length ? ` style="${esc(inlineStyleParts.join(";"))}"` : "";
+
+  if (tag.includes("Toolbar")) {
+    return `<div class="lp-node-toolbar"${styleAttr}>${esc(text || (State.lpData && State.lpData.app_label) || "App")}</div>`;
+  }
+  if (tag.includes("CardView")) {
+    return `<div class="lp-node-card"${styleAttr}>${childHtml || esc(text)}</div>`;
+  }
+  if (tag.includes("LinearLayout") || tag.includes("ScrollView") || tag.includes("FrameLayout") || tag.includes("RelativeLayout") || tag.includes("ConstraintLayout") || tag.includes("CoordinatorLayout") || tag.includes("DrawerLayout")) {
+    const isRow = String(attrs.orientation || "").toLowerCase() === "horizontal";
+    return `<div class="lp-node-container ${isRow ? "lp-node-row" : ""}"${styleAttr}>${childHtml}</div>`;
+  }
+  if (tag.includes("WebView")) {
+    const firstWeb = (State.lpData && State.lpData.web_entries && State.lpData.web_entries[0]) ? State.lpData.web_entries[0].url : "";
+    const src = firstWeb || (String(attrs.tag || "").startsWith("http") ? attrs.tag : "about:blank");
+    if (src === "about:blank") {
+      return `<div class="lp-node-card"><div class="mono" style="font-size:11px;color:var(--accent)">WebView (${esc(node.id || "webview")})</div><div class="muted mt-8">Tap <strong>▶ Run Native on Device</strong> for live hardware WebView browsing.</div></div>`;
+    }
+    return `<iframe class="lp-webview-iframe" src="${esc(src)}" sandbox="allow-scripts allow-same-origin allow-forms"></iframe>`;
+  }
+  if (tag.includes("Switch") || tag.includes("CheckBox") || tag.includes("RadioButton")) {
+    const inpType = tag.includes("RadioButton") ? "radio" : "checkbox";
+    const lbl = text || node.id || tag;
+    return `<label class="lp-node-toggle"${styleAttr}><input type="${inpType}" onchange="logLivePreviewEvent('Toggled ${esc(lbl)}: ' + this.checked)" /><span>${esc(lbl)}</span></label>`;
+  }
+  if (tag.includes("ProgressBar")) {
+    const pct = Math.max(0, Math.min(100, Number(attrs.progress || 65)));
+    return `<div class="lp-node-progress"><div style="width:${pct}%"></div></div>`;
+  }
+  if (tag.includes("EditText") || tag.includes("TextInput")) {
+    const isPwd = String(attrs.inputType || "").toLowerCase().includes("password");
+    return `<input class="lp-node-input" type="${isPwd ? "password" : "text"}" placeholder="${esc(hint || text || "Enter text...")}" onchange="logLivePreviewEvent('Input #${esc(node.id || "field")} updated')" />`;
+  }
+  if (tag.includes("Button")) {
+    const lbl = text || node.id || "Button";
+    return `<button type="button" class="lp-node-btn"${styleAttr} onclick="logLivePreviewEvent('Button clicked: ${esc(lbl)}'); toast('App: ${esc(lbl)}')">${esc(lbl)}</button>`;
+  }
+  if (tag.includes("TabLayout")) {
+    const labels = (text || "Tab 1 | Tab 2 | Tab 3").split("|").map(s => s.trim()).filter(Boolean);
+    return `<div class="lp-node-tabs">${labels.map((l, idx) => `<button type="button" class="lp-node-tab ${idx === 0 ? "active" : ""}" onclick="this.parentElement.querySelectorAll('.lp-node-tab').forEach(b=>b.classList.remove('active')); this.classList.add('active'); logLivePreviewEvent('Tab selected: ${esc(l)}')">${esc(l)}</button>`).join("")}</div>`;
+  }
+  if (tag.includes("ImageView")) {
+    return `<div class="lp-node-card" style="text-align:center"><span class="muted">🖼 ImageView (${esc(node.id || "image")})</span></div>`;
+  }
+  if (tag.includes("TextView")) {
+    return `<div class="lp-node-text"${styleAttr}>${esc(text || hint || "")}</div>`;
+  }
+  if (childHtml) {
+    return `<div class="lp-node-container"${styleAttr}>${childHtml}</div>`;
+  }
+  return text ? `<div class="lp-node-text"${styleAttr}>${esc(text)}</div>` : "";
+}
+
+function launchNativeLivePreviewOnDevice(autoBuildIfMissing = true) {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  if (autoBuildIfMissing && (!State.lpData || !State.lpData.has_built_apk)) {
+    triggerLivePreviewBuildAndReload(true);
+    return;
+  }
+  const artId = State.lpData && State.lpData.latest_apk ? (State.lpData.latest_apk.id || "") : "";
+  let targetName = "";
+  if (State.lpSelectedScreen.startsWith("activity:")) targetName = State.lpSelectedScreen;
+  else if (State.lpSelectedScreen.startsWith("layout:")) targetName = State.lpSelectedScreen.slice(7);
+  else if (State.lpSelectedScreen.startsWith("web:")) targetName = "assets/" + State.lpSelectedScreen.slice(4);
+
+  logLivePreviewEvent("Launching Zero-Install Live Sandbox on physical device" + (targetName ? (" (" + targetName + ")") : "") + "...");
+  if (window.AndroidApkBuilder && typeof window.AndroidApkBuilder.launchNativeLivePreview === "function") {
+    window.AndroidApkBuilder.launchNativeLivePreview(p.id, artId, targetName);
+  } else {
+    toast("Zero-Install Live Sandbox requires running inside the Android APK app.");
+  }
+}
+
+async function handleLivePreviewInstallOrLaunch(splitScreen = false) {
+  const p = getActiveProject();
+  if (!p || !State.lpData) return toast("Select a project first");
+  const pkg = State.lpData.package_name || p.package_name;
+  const inst = State.lpData.device_install || {};
+  const latestApk = State.lpData.latest_apk;
+
+  if (inst.installed && (splitScreen || !State.lpData.needs_rebuild)) {
+    logLivePreviewEvent(`Launching installed app ${pkg}${splitScreen ? " (Split Screen)" : ""}...`);
+    if (window.AndroidApkBuilder && typeof window.AndroidApkBuilder.launchInstalledApp === "function") {
+      window.AndroidApkBuilder.launchInstalledApp(pkg, splitScreen);
+    } else {
+      toast("Launch installed app works on physical Android device.");
+    }
+    return;
+  }
+
+  if (latestApk && latestApk.id) {
+    logLivePreviewEvent("Opening Android installer for " + (latestApk.file_name || latestApk.id) + "...");
+    installNativeApk(latestApk.id, "apk");
+    return;
+  }
+
+  await triggerLivePreviewBuildAndReload();
+}
+
+async function triggerLivePreviewBuildAndReload(autoLaunchSandbox = true) {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  State.lpAutoLaunchSandboxAfterBuild = !!autoLaunchSandbox;
+  logLivePreviewEvent("Compiling incremental Debug APK for Zero-Install Live Sandbox...");
+  const r = await api("POST", "/api/builds", { project_id: p.id, build_type: "debug", output_format: "apk" });
+  if (!r || !r.ok) {
+    State.lpAutoLaunchSandboxAfterBuild = false;
+    return toast((r && r.error) || "Could not start build");
+  }
+  State.activeBuildJobId = r.build_job_id;
+  toast(autoLaunchSandbox
+    ? "Building Debug APK — Zero-Install Live Sandbox will launch automatically when ready!"
+    : "Building Debug APK — Live Preview will refresh automatically on completion.");
+}
+
+async function resetLivePreviewSandboxData() {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  const pkg = (State.lpData && State.lpData.package_name) || p.package_name || "";
+  const r = await api("POST", `/api/projects/${encodeURIComponent(p.id)}/preview/clear-sandbox`, { package_name: pkg });
+  if (r && r.ok) {
+    State.lpRuntimeEvents = [];
+    const pre = document.getElementById("lpRuntimeLogPre");
+    if (pre) pre.textContent = "Sandbox app data & logs cleared.";
+    toast("Cleared isolated sandbox data for " + pkg);
+  }
+}
+
+async function runAdbSilentInstallAndLaunch() {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  const btn = document.getElementById("btnLpAdbHotInstall");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ ADB Installing...";
+  try {
+    const r = await api("POST", `/api/projects/${encodeURIComponent(p.id)}/preview/adb-install`, {});
+    if (r && r.ok) {
+      logLivePreviewEvent("ADB silent install & launch succeeded for " + (r.package_name || p.package_name));
+      toast("Installed & launched via ADB!");
+      await loadLivePreview(true);
+    } else if (r && !r.adb_available && State.lpData && State.lpData.latest_apk) {
+      logLivePreviewEvent("ADB not paired — opening Android native installer.");
+      installNativeApk(State.lpData.latest_apk.id, "apk");
+    } else {
+      logLivePreviewEvent("ADB install: " + ((r && r.error) || "failed"));
+      toast((r && r.error) || "ADB install failed");
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function refreshLivePreviewLogcat() {
+  const p = getActiveProject();
+  if (!p) return;
+  const pkg = (State.lpData && State.lpData.package_name) || p.package_name || "";
+  const r = await api("GET", `/api/projects/${encodeURIComponent(p.id)}/preview/logcat?package=${encodeURIComponent(pkg)}`);
+  if (r && r.ok) {
+    const pre = document.getElementById("lpRuntimeLogPre");
+    if (pre) {
+      pre.textContent = r.logs || "No logs yet.";
+      pre.scrollTop = pre.scrollHeight;
+    }
+  }
 }
 
 // ============================================================================
@@ -689,6 +1297,7 @@ function setSidebarOpen(open) {
   if (sidebar) sidebar.classList.toggle("open", State.sidebarOpen);
   if (backdrop) backdrop.classList.toggle("open", State.sidebarOpen);
   if (btn) btn.setAttribute("aria-expanded", String(State.sidebarOpen));
+  syncInlineSandboxOverlayVisibility();
 }
 
 function setIdeFilesDrawerOpen(open) {
@@ -1348,14 +1957,19 @@ function updateWhatWentWrongPanel(reportText) {
   const pre = document.getElementById("whatWentWrongPre");
   const sub = document.getElementById("wwwSubtitle");
   if (!box || !pre) return;
+  const retryGradleBtn = document.getElementById("btnRetryWithGradle");
   if (clean) {
     box.style.display = "block";
     pre.textContent = clean;
     const errLines = clean.split(/\r?\n/).length;
     if (sub) sub.textContent = errLines + " lines";
+    if (retryGradleBtn) {
+      retryGradleBtn.style.display = State.lastBuildUsedScript ? "inline-flex" : "none";
+    }
   } else {
     box.style.display = "none";
     pre.textContent = "";
+    if (retryGradleBtn) retryGradleBtn.style.display = "none";
   }
 }
 
@@ -1376,7 +1990,158 @@ function appendBuildLogLine(line) {
   }
 }
 
+function getSelectedBuildScriptObj() {
+  const sum = State.buildScriptsSummary;
+  if (!sum || !Array.isArray(sum.scripts) || !sum.scripts.length) return null;
+  const sel = document.getElementById("buildScriptSelect");
+  const curPath = (sel && sel.value) || sum.selected_script || sum.recommended_script || "";
+  return sum.scripts.find(s => s.path === curPath) || sum.scripts[0];
+}
+
+function renderBuildScriptBanner(summary) {
+  State.buildScriptsSummary = summary || null;
+  const banner = document.getElementById("buildScriptBanner");
+  if (!banner) return;
+  const scripts = (summary && summary.scripts) || [];
+  const ciHints = (summary && summary.ci_hints) || [];
+  if (!scripts.length && !ciHints.length) {
+    banner.style.display = "none";
+    return;
+  }
+  banner.style.display = "block";
+
+  const sel = document.getElementById("buildScriptSelect");
+  const modeSel = document.getElementById("buildExecModeSelect");
+  const argsInp = document.getElementById("buildScriptArgsInput");
+
+  if (sel) {
+    const preferred = (summary && (summary.selected_script || summary.recommended_script)) || "";
+    sel.innerHTML = scripts.length
+      ? scripts.map(s => `<option value="${esc(s.path)}" ${s.path === preferred ? "selected" : ""}>${esc(s.path)}${s.trusted ? " ✓" : ""}</option>`).join("")
+      : `<option value="">CI Workflow Hint Only</option>`;
+  }
+  const active = getSelectedBuildScriptObj();
+  if (modeSel) {
+    const effMode = (summary && summary.effective_mode) || "gradle";
+    modeSel.value = active && active.trusted ? effMode : "gradle";
+  }
+  if (argsInp) {
+    const savedArgs = (summary && summary.script_args) || "";
+    argsInp.value = savedArgs || (active && active.suggested_args) || "";
+  }
+  updateSelectedBuildScriptDetails();
+}
+
+function updateSelectedBuildScriptDetails() {
+  const active = getSelectedBuildScriptObj();
+  const titleEl = document.getElementById("buildScriptTitle");
+  const rolePill = document.getElementById("buildScriptRolePill");
+  const trustPill = document.getElementById("buildScriptTrustPill");
+  const trustBtn = document.getElementById("btnTrustBuildScript");
+  const revokeBtn = document.getElementById("btnRevokeBuildScript");
+  const inspectBtn = document.getElementById("btnInspectBuildScript");
+  const detailsEl = document.getElementById("buildScriptDetails");
+  const ciHints = (State.buildScriptsSummary && State.buildScriptsSummary.ci_hints) || [];
+
+  if (!active) {
+    if (titleEl) titleEl.textContent = "💡 CI Workflow Hints";
+    if (rolePill) rolePill.textContent = "READ-ONLY";
+    if (trustPill) { trustPill.textContent = "Gradle"; trustPill.className = "pill pill-muted mono"; }
+    if (trustBtn) trustBtn.style.display = "none";
+    if (revokeBtn) revokeBtn.style.display = "none";
+    if (inspectBtn) inspectBtn.style.display = "none";
+    if (detailsEl) {
+      detailsEl.innerHTML = ciHints.map(h =>
+        `<div><strong>${esc(h.file)}:</strong> <span class="mono">${(h.commands || []).map(c => esc(c)).join(" ; ")}</span></div>`).join("");
+    }
+    return;
+  }
+
+  if (titleEl) titleEl.textContent = `📜 ${active.path}`;
+  if (rolePill) {
+    const roleLabel = active.role === "FULL_BUILD" ? "Full Build Script"
+      : (active.role === "PRE_BUILD_HOOK" ? "Pre-Build Hook" : "Task Runner");
+    rolePill.textContent = roleLabel;
+  }
+  if (trustPill) {
+    if (active.trusted) {
+      trustPill.textContent = `Trusted (${active.short_sha256}) ✓`;
+      trustPill.className = "pill pill-green mono";
+    } else if (active.hash_changed) {
+      trustPill.textContent = "Modified — Re-approve";
+      trustPill.className = "pill pill-red mono";
+    } else {
+      trustPill.textContent = "Unverified";
+      trustPill.className = "pill pill-amber mono";
+    }
+  }
+  if (trustBtn) {
+    trustBtn.style.display = "inline-flex";
+    trustBtn.textContent = active.trusted ? "💾 Save Mode" : (active.hash_changed ? "✅ Re-Approve" : "✅ Trust & Use");
+  }
+  if (revokeBtn) revokeBtn.style.display = active.trusted ? "inline-flex" : "none";
+  if (inspectBtn) inspectBtn.style.display = "inline-flex";
+
+  const lines = [];
+  const caps = active.capabilities || [];
+  if (caps.length) {
+    lines.push(`<div><strong>Detected:</strong> ${caps.map(c => `<span class="pill pill-muted" style="margin-right:4px">${esc(c)}</span>`).join("")}</div>`);
+  }
+  const missing = active.missing_tools || [];
+  if (missing.length) {
+    lines.push(`<div class="build-script-warn">⚠ Missing Termux CLI tools: <span class="mono">${missing.map(m => esc(m)).join(", ")}</span></div>`);
+  }
+  for (const w of (active.warnings || [])) {
+    lines.push(`<div class="build-script-warn">⚠ ${esc(w)}</div>`);
+  }
+  if (ciHints.length) {
+    lines.push(`<div><strong>CI Hint (${esc(ciHints[0].file)}):</strong> <span class="mono">${(ciHints[0].commands || []).slice(0, 2).map(c => esc(c)).join(" ; ")}</span></div>`);
+  }
+  if (detailsEl) detailsEl.innerHTML = lines.join("");
+}
+
+async function trustAndUseSelectedBuildScript() {
+  const p = getActiveProject();
+  const active = getSelectedBuildScriptObj();
+  if (!p || !active) return toast("No build script selected");
+  const modeSel = document.getElementById("buildExecModeSelect");
+  const argsInp = document.getElementById("buildScriptArgsInput");
+  let chosenMode = modeSel ? modeSel.value : "script";
+  if (chosenMode === "gradle" && !active.trusted) {
+    chosenMode = active.role === "PRE_BUILD_HOOK" ? "prebuild_gradle" : "script";
+    if (modeSel) modeSel.value = chosenMode;
+  }
+  const r = await api("POST", `/api/projects/${encodeURIComponent(p.id)}/build-scripts/trust`, {
+    script_path: active.path,
+    mode: chosenMode,
+    script_args: argsInp ? argsInp.value.trim() : "",
+    approve: true
+  });
+  if (r && r.ok) {
+    renderBuildScriptBanner(r);
+    toast(`Trusted ${active.path} (${chosenMode})`);
+  } else {
+    toast((r && r.error) || "Could not approve build script");
+  }
+}
+
+async function revokeSelectedBuildScriptTrust() {
+  const p = getActiveProject();
+  const active = getSelectedBuildScriptObj();
+  if (!p || !active) return;
+  const r = await api("POST", `/api/projects/${encodeURIComponent(p.id)}/build-scripts/revoke`, {
+    script_path: active.path
+  });
+  if (r && r.ok) {
+    renderBuildScriptBanner(r);
+    toast(`Revoked trust for ${active.path} (switched to Standard Gradle)`);
+  }
+}
+
 function renderManifestPreparation(mf) {
+  if (mf && mf.build_scripts) {
+    renderBuildScriptBanner(mf.build_scripts);
+  }
   const missing = (mf.missing_resources || []).length;
   const cached = (mf.cached_resources || []).length;
   const total = cached + missing;
@@ -1469,7 +2234,7 @@ function renderBuildStateBanner(state, label, detail, progress) {
   }
 }
 
-async function startBuild() {
+async function startBuild(forceStandardGradle = false) {
   const p = getActiveProject();
   if (!p) return toast("Create or select a project first");
   State.activePrepRows = {};
@@ -1478,11 +2243,37 @@ async function startBuild() {
   updateWhatWentWrongPanel("");
   const buildType = document.getElementById("buildTypeSelect").value;
   const outputFormat = document.getElementById("buildFormatSelect").value;
-  const r = await api("POST", "/api/builds", { project_id: p.id, build_type: buildType, output_format: outputFormat });
+
+  const modeSel = document.getElementById("buildExecModeSelect");
+  const scriptSel = document.getElementById("buildScriptSelect");
+  const argsInp = document.getElementById("buildScriptArgsInput");
+  const activeScript = getSelectedBuildScriptObj();
+
+  let buildMode = forceStandardGradle ? "gradle" : ((modeSel && modeSel.value) || "gradle");
+  const scriptPath = (scriptSel && scriptSel.value) || "";
+  const scriptArgs = (argsInp && argsInp.value.trim()) || "";
+
+  if (!forceStandardGradle && buildMode !== "gradle") {
+    if (!activeScript || !activeScript.trusted) {
+      toast("Approve & trust the build script first (or switch to Standard Gradle)");
+      return;
+    }
+  }
+  State.lastBuildUsedScript = buildMode !== "gradle";
+
+  const payload = {
+    project_id: p.id,
+    build_type: buildType,
+    output_format: outputFormat,
+    build_mode: buildMode,
+    script_path: buildMode !== "gradle" ? scriptPath : "",
+    script_args: buildMode !== "gradle" ? scriptArgs : ""
+  };
+  const r = await api("POST", "/api/builds", payload);
   if (!r.ok) return toast(r.error || "Could not start build");
   State.activeBuildJobId = r.build_job_id;
   UI.switchView("build");
-  renderBuildStateBanner("CREATED", "Build Started", "Analyzing project requirements...", 5);
+  renderBuildStateBanner("CREATED", "Build Started", buildMode !== "gradle" ? ("Preparing script: " + scriptPath) : "Analyzing project requirements...", 5);
   toast("Build job started: " + r.build_job_id);
 }
 
@@ -1609,6 +2400,49 @@ async function loadBuildHistory() {
   }
   State.artifactsByBuildJobId = byJob;
   renderBuildHistory();
+}
+
+async function clearAllBuildHistoryAndApks(e) {
+  if (e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+  const btn = document.getElementById("btnClearBuildHistory");
+  const origText = btn ? btn.textContent : "🗑 Clear All";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Clearing...";
+  }
+  try {
+    const r = await api("POST", "/api/builds/clear-history", {});
+    if (!r || !r.ok) {
+      return toast((r && r.error) || "Could not clear build history");
+    }
+    State.expandedHistoryDetailIds.clear();
+    const skippedActive = Number(r.skipped_active_builds || 0);
+    if (skippedActive === 0) {
+      State.activeBuildJobId = "";
+      const logsPre = document.getElementById("buildLogsPre");
+      if (logsPre) logsPre.textContent = "No build logs yet.";
+      updateBuildLogMeta("");
+      updateWhatWentWrongPanel("");
+    }
+    await loadBuildHistory();
+    const delBuilds = Number(r.deleted_builds || 0);
+    const delArts = Number(r.deleted_artifacts || 0);
+    const freed = Number(r.freed_bytes || 0);
+    if (delBuilds === 0 && delArts === 0) {
+      toast(skippedActive > 0 ? "Active build preserved; no finished history to delete" : "Build history and APKs are already empty");
+    } else {
+      const skippedNote = skippedActive > 0 ? ` (${skippedActive} active kept)` : "";
+      toast(`Deleted ${delBuilds} build(s) & ${delArts} APK(s)${freed > 0 ? (" · freed " + fmtBytes(freed)) : ""}${skippedNote}`);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
 }
 
 async function copyBuildFailureById(buildJobId, btnEl) {
@@ -1796,7 +2630,7 @@ async function createFromTemplate(id, title, lang, ui) {
     State.activeProjectId = r.project.id;
     await loadProjects();
     toast("Created project from template: " + r.project.name);
-    UI.switchView("visual");
+    UI.switchView("preview");
   }
 }
 
@@ -2011,6 +2845,844 @@ async function loadSettings() {
   }, false);
   refreshBackgroundProtectionUi();
   refreshGithubStatusBadgeQuietly();
+  refreshAiStatusQuietly();
+}
+
+// ============================================================================
+// 10B. BUILD-AWARE AI CODING AGENT + MULTI-PROVIDER API KEY & MODEL CONFIG
+// ============================================================================
+const AI_PROVIDER_DEFAULTS = {
+  gemini: { name: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta" },
+  openai: { name: "OpenAI", baseUrl: "https://api.openai.com/v1" },
+  anthropic: { name: "Anthropic Claude", baseUrl: "https://api.anthropic.com/v1" },
+  openrouter: { name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
+  groq: { name: "Groq", baseUrl: "https://api.groq.com/openai/v1" },
+  xai: { name: "xAI (Grok)", baseUrl: "https://api.x.ai/v1" },
+  deepseek: { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1" },
+  mistral: { name: "Mistral AI", baseUrl: "https://api.mistral.ai/v1" },
+  together: { name: "Together AI", baseUrl: "https://api.together.xyz/v1" },
+  fireworks: { name: "Fireworks AI", baseUrl: "https://api.fireworks.ai/inference/v1" },
+  perplexity: { name: "Perplexity", baseUrl: "https://api.perplexity.ai" },
+  custom: { name: "Custom (OpenAI-Compatible)", baseUrl: "" }
+};
+
+function detectAiProviderFromKeyClient(rawKey, baseUrl) {
+  const k = (rawKey || "").trim();
+  const u = (baseUrl || "").trim().toLowerCase();
+  if (k.startsWith("AIza")) return "gemini";
+  if (k.startsWith("sk-ant-")) return "anthropic";
+  if (k.startsWith("sk-or-")) return "openrouter";
+  if (k.startsWith("gsk_")) return "groq";
+  if (k.startsWith("xai-")) return "xai";
+  if (k.startsWith("pplx-")) return "perplexity";
+  if (k.startsWith("fw_")) return "fireworks";
+  if (k.startsWith("tgp_v1_") || k.startsWith("together_")) return "together";
+  if (u.includes("generativelanguage.googleapis.com")) return "gemini";
+  if (u.includes("api.anthropic.com")) return "anthropic";
+  if (u.includes("openrouter.ai")) return "openrouter";
+  if (u.includes("api.groq.com")) return "groq";
+  if (u.includes("api.x.ai")) return "xai";
+  if (u.includes("api.deepseek.com")) return "deepseek";
+  if (u.includes("api.mistral.ai")) return "mistral";
+  if (u.includes("api.together.xyz")) return "together";
+  if (u.includes("api.fireworks.ai")) return "fireworks";
+  if (u.includes("api.perplexity.ai")) return "perplexity";
+  if (u.includes("api.openai.com")) return "openai";
+  if (k.startsWith("sk-proj-") || k.startsWith("sk-svcacct-")) return "openai";
+  if (k.startsWith("sk-")) return "openai";
+  return "";
+}
+
+async function refreshAiStatusQuietly() {
+  try {
+    const r = await api("GET", "/api/ai/config");
+    if (r && r.ok && r.config) {
+      State.aiConfig = r.config;
+      State.aiModels = r.config.models || [];
+      State.aiSupportedProviders = r.supported_providers || [];
+      updateAiStatusUi(r.config);
+    }
+  } catch (e) {}
+}
+
+function updateAiStatusUi(cfg) {
+  const connected = !!(cfg && cfg.connected && cfg.has_api_key);
+  const stPill = document.getElementById("aiStatusPill");
+  const provPill = document.getElementById("aiProviderPill");
+  const modPill = document.getElementById("aiActiveModelPill");
+  const projPill = document.getElementById("aiActiveProjectPill");
+  const subEl = document.getElementById("aiStatusSubtitle");
+  const tabDot = document.getElementById("aiConfigTabDot");
+  const maskBadge = document.getElementById("aiKeyMaskedBadge");
+
+  if (stPill) {
+    stPill.textContent = connected ? "Connected" : (cfg && cfg.has_api_key ? "Key Saved" : "No API Key");
+    stPill.className = "pill " + (connected ? "pill-green" : "pill-red");
+  }
+  if (tabDot) {
+    tabDot.className = "dot " + (connected ? "dot-green" : "dot-red");
+  }
+  if (provPill) {
+    provPill.textContent = "Provider: " + ((cfg && cfg.provider_name) || "Auto");
+  }
+  if (modPill) {
+    modPill.textContent = "Model: " + ((cfg && cfg.model_id) || "Not selected");
+  }
+  if (maskBadge) {
+    maskBadge.textContent = (cfg && cfg.has_api_key) ? ("Saved: " + (cfg.api_key_masked || "••••••••")) : "";
+  }
+  const activeProj = getActiveProject();
+  if (projPill) {
+    projPill.textContent = activeProj ? ("Project: " + activeProj.name) : "Project: None selected";
+  }
+  if (subEl) {
+    if (connected) {
+      subEl.textContent = `Ready with ${cfg.provider_name} (${cfg.model_id || "default"}) · ${(cfg.models || []).length} model(s) loaded.`;
+    } else {
+      subEl.textContent = "Configure any AI API key — provider & live models auto-detect automatically.";
+    }
+  }
+  const floatSub = document.getElementById("aiFloatSub");
+  if (floatSub) {
+    if (connected) {
+      floatSub.textContent = `${cfg.provider_name || "AI"} · ${cfg.model_id || "default"}${activeProj ? (" · " + activeProj.name) : ""}`;
+    } else {
+      floatSub.textContent = "Tap 🔑 to set API key & auto-fetch models";
+    }
+  }
+  updateAiChatHeadIndicators();
+}
+
+function renderAiModelsDropdowns(selectedModelId) {
+  const sel = document.getElementById("aiModelSelect");
+  const quickSel = document.getElementById("aiAgentModelQuick");
+  const cntBadge = document.getElementById("aiModelsCountBadge");
+  const filterQ = ((document.getElementById("aiModelFilter") && document.getElementById("aiModelFilter").value) || "").trim().toLowerCase();
+  const models = State.aiModels || [];
+  const filtered = models.filter(m => !filterQ || (m.id || "").toLowerCase().includes(filterQ) || (m.name || "").toLowerCase().includes(filterQ));
+  const targetModel = selectedModelId || (State.aiConfig && State.aiConfig.model_id) || "";
+
+  if (cntBadge) cntBadge.textContent = `${models.length} model(s)`;
+  if (sel) {
+    if (!filtered.length) {
+      sel.innerHTML = `<option value="${esc(targetModel)}">${targetModel ? esc(targetModel) : "— Paste API key & click Detect / Fetch Models —"}</option>`;
+    } else {
+      sel.innerHTML = filtered.map(m => {
+        const ctx = m.context_length ? ` (${Math.round(m.context_length / 1000)}k ctx)` : "";
+        return `<option value="${esc(m.id)}" ${m.id === targetModel ? "selected" : ""}>${esc(m.id)}${ctx}</option>`;
+      }).join("");
+      if (targetModel && !filtered.some(m => m.id === targetModel)) {
+        sel.insertAdjacentHTML("afterbegin", `<option value="${esc(targetModel)}" selected>${esc(targetModel)} (current)</option>`);
+      }
+    }
+  }
+  const quickOptsHtml = `<option value="">Use configured model (${esc(targetModel || "default")})</option>`
+    + models.slice(0, 80).map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join("");
+  if (quickSel) {
+    const prevVal = quickSel.value;
+    quickSel.innerHTML = quickOptsHtml;
+    if (prevVal) quickSel.value = prevVal;
+  }
+  const floatQuick = document.getElementById("aiFloatModelQuick");
+  if (floatQuick) {
+    const prevFloat = floatQuick.value;
+    floatQuick.innerHTML = quickOptsHtml;
+    if (prevFloat) floatQuick.value = prevFloat;
+  }
+}
+
+function populateAiConfigForm(cfg) {
+  if (!cfg) return;
+  document.getElementById("aiApiKeyInput").value = "";
+  const provSel = document.getElementById("aiProviderSelect");
+  if (provSel && Array.from(provSel.options).some(o => o.value === cfg.provider)) {
+    provSel.value = cfg.provider;
+  }
+  document.getElementById("aiBaseUrlInput").value = cfg.base_url || "";
+  document.getElementById("aiModelCustomInput").value = cfg.model_id || "";
+  const pill = document.getElementById("aiLiveDetectPill");
+  if (pill) pill.textContent = cfg.provider_name || "Auto-Detect";
+  State.aiModels = cfg.models || [];
+  renderAiModelsDropdowns(cfg.model_id);
+  updateAiStatusUi(cfg);
+}
+
+async function loadAiWorkspace() {
+  UI.switchAiTab(State.aiTab || "agent");
+  const r = await api("GET", "/api/ai/config");
+  if (r && r.ok && r.config) {
+    State.aiConfig = r.config;
+    State.aiSupportedProviders = r.supported_providers || [];
+    populateAiConfigForm(r.config);
+  } else {
+    updateAiStatusUi(State.aiConfig);
+  }
+  await syncAiAgentSession();
+  renderAiComposerAttachments();
+}
+
+function handleAiKeyLivePreview() {
+  const keyVal = (document.getElementById("aiApiKeyInput").value || "").trim();
+  const baseVal = (document.getElementById("aiBaseUrlInput").value || "").trim();
+  const provSel = document.getElementById("aiProviderSelect");
+  const pill = document.getElementById("aiLiveDetectPill");
+  const hint = document.getElementById("aiKeyDetectHint");
+
+  if (!keyVal) {
+    if (pill) pill.textContent = (State.aiConfig && State.aiConfig.provider_name) || "Auto-Detect";
+    return;
+  }
+  const det = detectAiProviderFromKeyClient(keyVal, baseVal);
+  if (det && AI_PROVIDER_DEFAULTS[det]) {
+    const info = AI_PROVIDER_DEFAULTS[det];
+    if (pill) pill.textContent = "Detected: " + info.name;
+    if (provSel && provSel.value === "auto") {
+      if (info.baseUrl) document.getElementById("aiBaseUrlInput").value = info.baseUrl;
+    }
+    if (hint) {
+      hint.textContent = `Auto-detected provider: ${info.name}` + (keyVal.startsWith("sk-") && !keyVal.startsWith("sk-proj-") ? " (will auto-probe DeepSeek if OpenAI rejects key)" : "") + ". Click Save & Fetch Models.";
+    }
+  }
+}
+
+async function detectAndFetchAiModels(persistAfter = false) {
+  const btn = document.getElementById("btnAiDetectFetchModels");
+  const box = document.getElementById("aiConfigStatusBox");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ Fetching Models...";
+  box.style.display = "flex";
+  box.className = "gh-test-result mt-12";
+  box.innerHTML = `<div class="muted">Auto-detecting provider and fetching live model catalog from API...</div>`;
+
+  try {
+    const r = await api("POST", "/api/ai/detect-models", {
+      api_key: document.getElementById("aiApiKeyInput").value.trim(),
+      provider: document.getElementById("aiProviderSelect").value,
+      base_url: document.getElementById("aiBaseUrlInput").value.trim(),
+      persist: persistAfter
+    });
+    if (r && r.ok) {
+      State.aiModels = r.models || [];
+      const provSel = document.getElementById("aiProviderSelect");
+      if (provSel && Array.from(provSel.options).some(o => o.value === r.provider)) {
+        provSel.value = r.provider;
+      }
+      document.getElementById("aiBaseUrlInput").value = r.base_url || "";
+      document.getElementById("aiModelCustomInput").value = r.recommended_model || "";
+      const pill = document.getElementById("aiLiveDetectPill");
+      if (pill) pill.textContent = "Verified: " + (r.provider_name || r.provider);
+      renderAiModelsDropdowns(r.recommended_model);
+
+      box.className = "gh-test-result mt-12 ok";
+      box.innerHTML = `
+        <div class="card-head" style="margin-bottom:2px">
+          <strong>✅ Connected to ${esc(r.provider_name || r.provider)}</strong>
+          <span class="pill pill-green">${Number(r.model_count || 0)} model(s)</span>
+        </div>
+        <div class="muted mono">Base URL: ${esc(r.base_url || "")} · Recommended: ${esc(r.recommended_model || "")}</div>`;
+      toast(`Detected ${r.provider_name}: loaded ${r.model_count} model(s)!`);
+      if (persistAfter) await refreshAiStatusQuietly();
+    } else {
+      box.className = "gh-test-result mt-12 err";
+      box.innerHTML = `
+        <div class="card-head" style="margin-bottom:2px">
+          <strong>❌ Provider Detection / Model Fetch Failed</strong>
+          <span class="pill pill-red">${esc((r && r.error_code) || "ERROR")}</span>
+        </div>
+        <div class="muted" style="color:var(--red)">${esc((r && r.error) || "Could not verify API key or fetch models.")}</div>`;
+      toast((r && r.error) || "Failed to fetch models");
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function saveAiConfigAndFetch() {
+  const btn = document.getElementById("btnAiSaveConfig");
+  const box = document.getElementById("aiConfigStatusBox");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ Saving & Fetching...";
+  try {
+    const customModel = document.getElementById("aiModelCustomInput").value.trim();
+    const selModel = document.getElementById("aiModelSelect").value.trim();
+    const r = await api("POST", "/api/ai/config", {
+      api_key: document.getElementById("aiApiKeyInput").value.trim(),
+      provider: document.getElementById("aiProviderSelect").value,
+      base_url: document.getElementById("aiBaseUrlInput").value.trim(),
+      model_id: customModel || selModel,
+      fetch_models: true
+    });
+    if (r && r.ok && r.config) {
+      State.aiConfig = r.config;
+      populateAiConfigForm(r.config);
+      box.style.display = "flex";
+      const fr = r.fetch_result;
+      if (fr && !fr.ok) {
+        box.className = "gh-test-result mt-12 err";
+        box.innerHTML = `<div><strong>⚠ Key saved, model fetch warning:</strong> <span class="muted">${esc(fr.error || r.warning || "")}</span></div>`;
+        toast(r.warning || "AI config saved with model fetch warning");
+      } else {
+        box.className = "gh-test-result mt-12 ok";
+        box.innerHTML = `
+          <div class="card-head" style="margin-bottom:2px">
+            <strong>✅ Saved &amp; Connected: ${esc(r.config.provider_name)}</strong>
+            <span class="pill pill-green">${Number(r.config.model_count || 0)} model(s)</span>
+          </div>
+          <div class="muted mono">Active Model: ${esc(r.config.model_id)} · Key: ${esc(r.config.api_key_masked || "saved")}</div>`;
+        toast(`Saved ${r.config.provider_name} (${r.config.model_id})`);
+      }
+    } else {
+      toast((r && r.error) || "Failed to save AI configuration");
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function disconnectAiConfigAction() {
+  if (!confirm("Remove your stored encrypted AI API key?")) return;
+  const r = await api("POST", "/api/ai/disconnect", {});
+  if (r && r.ok) {
+    State.aiConfig = r.config || null;
+    State.aiModels = [];
+    populateAiConfigForm(r.config || { connected: false, has_api_key: false, provider: "gemini", models: [] });
+    document.getElementById("aiConfigStatusBox").style.display = "none";
+    toast("AI API key securely removed");
+  } else {
+    toast((r && r.error) || "Failed to remove API key");
+  }
+}
+
+function renderColoredDiffHtml(diffText) {
+  return String(diffText || "").split("\n").map(line => {
+    if (line.startsWith("+ ")) return `<span class="ai-diff-add">${esc(line)}</span>`;
+    if (line.startsWith("- ")) return `<span class="ai-diff-del">${esc(line)}</span>`;
+    return `<span class="ai-diff-hdr">${esc(line)}</span>`;
+  }).join("");
+}
+
+function renderAiComposerAttachments() {
+  const chips = [];
+  if (State.aiPendingBuildLog) {
+    const lineCnt = State.aiPendingBuildLog.split(/\r?\n/).filter(Boolean).length;
+    chips.push(`<span class="pill pill-amber">⚠ Build Error (${lineCnt} lines) <button type="button" class="btn btn-ghost btn-xs" style="margin-left:4px;padding:0 4px;min-height:18px" onclick="State.aiPendingBuildLog=''; renderAiComposerAttachments();">✕</button></span>`);
+  }
+  for (const f of State.aiPendingAttachedFiles) {
+    chips.push(`<span class="pill pill-blue mono">📄 ${esc(f)} <button type="button" class="btn btn-ghost btn-xs" data-rm-file="${esc(f)}" style="margin-left:4px;padding:0 4px;min-height:18px" onclick="State.aiPendingAttachedFiles=State.aiPendingAttachedFiles.filter(x=>x!==this.dataset.rmFile); renderAiComposerAttachments();">✕</button></span>`);
+  }
+  const html = chips.join("");
+  for (const id of ["aiComposerAttachments", "aiFloatComposerAttachments"]) {
+    const box = document.getElementById(id);
+    if (!box) continue;
+    box.style.display = chips.length ? "flex" : "none";
+    box.innerHTML = html;
+  }
+}
+
+function updateAiChatHeadVisibility() {
+  const fab = document.getElementById("aiChatHeadFab");
+  if (!fab) return;
+  const onFullAi = State.view === "ai";
+  fab.classList.toggle("hidden-on-ai-view", onFullAi);
+  fab.classList.toggle("overlay-open", !!State.aiOverlayOpen && !onFullAi);
+  fab.setAttribute("aria-expanded", String(!!State.aiOverlayOpen));
+}
+
+function updateAiChatHeadIndicators() {
+  const fab = document.getElementById("aiChatHeadFab");
+  const dot = document.getElementById("aiFabStatusDot");
+  const badge = document.getElementById("aiFabBadge");
+  const st = State.aiSessionStatus || "IDLE";
+  const connected = !!(State.aiConfig && State.aiConfig.connected && State.aiConfig.has_api_key);
+  const running = st === "RUNNING";
+  const awaiting = st === "AWAITING_APPROVAL";
+
+  if (fab) {
+    fab.classList.toggle("running", running);
+    fab.classList.toggle("awaiting", awaiting);
+  }
+  if (dot) {
+    dot.className = "ai-fab-status-dot dot " + (awaiting ? "dot-amber" : (running ? "dot-blue" : (connected ? "dot-green" : "dot-red")));
+  }
+  if (badge) {
+    const minimized = !State.aiOverlayOpen && State.view !== "ai";
+    if (minimized && awaiting) {
+      badge.textContent = "!";
+      badge.style.display = "inline-flex";
+    } else if (minimized && State.aiFabUnreadCount > 0) {
+      badge.textContent = State.aiFabUnreadCount > 9 ? "9+" : String(State.aiFabUnreadCount);
+      badge.style.display = "inline-flex";
+    } else {
+      badge.style.display = "none";
+    }
+  }
+}
+
+async function setAiFloatingOverlayOpen(open) {
+  const next = !!open;
+  const wasOpen = !!State.aiOverlayOpen;
+  State.aiOverlayOpen = next;
+  if (next) {
+    if (!wasOpen) State.aiOverlayOpenedAt = Date.now();
+    State.aiFabUnreadCount = 0;
+    if (State.sidebarOpen) setSidebarOpen(false);
+    if (State.ideDrawerOpen) setIdeFilesDrawerOpen(false);
+  }
+  const ov = document.getElementById("aiFloatingOverlay");
+  const bd = document.getElementById("aiFloatBackdrop");
+  if (ov) {
+    ov.classList.toggle("open", State.aiOverlayOpen);
+    ov.setAttribute("aria-hidden", String(!State.aiOverlayOpen));
+  }
+  if (bd) {
+    bd.classList.toggle("open", State.aiOverlayOpen);
+    bd.setAttribute("aria-hidden", String(!State.aiOverlayOpen));
+  }
+  updateAiChatHeadVisibility();
+  updateAiChatHeadIndicators();
+  syncInlineSandboxOverlayVisibility();
+  if (State.aiOverlayOpen) {
+    renderAiComposerAttachments();
+    if (!State.aiConfig) await refreshAiStatusQuietly();
+    else updateAiStatusUi(State.aiConfig);
+    renderAiModelsDropdowns();
+    await syncAiAgentSession();
+    // Only auto-focus on desktop so Android soft keyboard never causes a viewport jump mid-open
+    if (window.innerWidth > 820) {
+      const inp = document.getElementById("aiFloatPrompt");
+      if (inp) setTimeout(() => { if (State.aiOverlayOpen) inp.focus(); }, 180);
+    }
+  }
+}
+
+function toggleAiFloatingOverlayExpanded() {
+  State.aiOverlayExpanded = !State.aiOverlayExpanded;
+  const ov = document.getElementById("aiFloatingOverlay");
+  const btn = document.getElementById("btnAiFloatExpand");
+  if (ov) ov.classList.toggle("expanded", State.aiOverlayExpanded);
+  if (btn) btn.textContent = State.aiOverlayExpanded ? "🗕" : "⛶";
+}
+
+function initDraggableAiChatHead() {
+  const fab = document.getElementById("aiChatHeadFab");
+  if (!fab) return;
+  const STORAGE_KEY = "apkbuilder_ai_fab_pos";
+  const FAB_SIZE = 54;
+  const EDGE_MARGIN = 12;
+
+  const clampPos = (left, top) => {
+    const bottomSafe = window.innerWidth <= 820 ? 72 : 18;
+    const maxL = Math.max(EDGE_MARGIN, window.innerWidth - FAB_SIZE - EDGE_MARGIN);
+    const maxT = Math.max(58, window.innerHeight - FAB_SIZE - bottomSafe);
+    return {
+      left: Math.max(EDGE_MARGIN, Math.min(maxL, left)),
+      top: Math.max(58, Math.min(maxT, top))
+    };
+  };
+
+  const applyPos = (left, top, persist = false) => {
+    const c = clampPos(left, top);
+    fab.style.left = c.left + "px";
+    fab.style.top = c.top + "px";
+    fab.style.right = "auto";
+    fab.style.bottom = "auto";
+    if (persist) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(c)); } catch (e) {}
+    }
+  };
+
+  // Restore saved chat head position if available
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+    if (saved && typeof saved.left === "number" && typeof saved.top === "number") {
+      applyPos(saved.left, saved.top, false);
+    }
+  } catch (e) {}
+
+  const DRAG_THRESHOLD_PX = 14;
+  let activePointerId = null;
+  let dragged = false;
+  let captured = false;
+  let startX = 0, startY = 0, origLeft = 0, origTop = 0;
+  let lastHandledAt = 0;
+  let snapTimer = null;
+
+  const snapToNearestEdge = (curLeft, curTop, persist) => {
+    const snapLeft = (curLeft + FAB_SIZE / 2 < window.innerWidth / 2)
+      ? EDGE_MARGIN
+      : (window.innerWidth - FAB_SIZE - EDGE_MARGIN);
+    fab.classList.add("snapping");
+    clearTimeout(snapTimer);
+    applyPos(snapLeft, curTop, persist);
+    snapTimer = setTimeout(() => fab.classList.remove("snapping"), 240);
+  };
+
+  const cleanupPointer = (pointerId) => {
+    activePointerId = null;
+    fab.classList.remove("dragging");
+    if (captured) {
+      captured = false;
+      try { fab.releasePointerCapture(pointerId); } catch (err) {}
+    }
+  };
+
+  fab.addEventListener("pointerdown", (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (activePointerId !== null) return;
+    e.stopPropagation();
+    activePointerId = e.pointerId;
+    dragged = false;
+    captured = false;
+    fab.classList.remove("snapping");
+    const rect = fab.getBoundingClientRect();
+    startX = e.clientX;
+    startY = e.clientY;
+    origLeft = rect.left;
+    origTop = rect.top;
+  });
+
+  window.addEventListener("pointermove", (e) => {
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    const dx = e.clientX - startX;
+    const dy = e.clientY - startY;
+    if (!dragged && Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX) {
+      dragged = true;
+      fab.classList.add("dragging");
+      try { fab.setPointerCapture(e.pointerId); captured = true; } catch (err) {}
+    }
+    if (dragged) {
+      e.preventDefault();
+      applyPos(origLeft + dx, origTop + dy, false);
+    }
+  }, { passive: false });
+
+  const endPointer = (e) => {
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    const wasDragged = dragged;
+    cleanupPointer(e.pointerId);
+    lastHandledAt = Date.now();
+    if (wasDragged) {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = fab.getBoundingClientRect();
+      snapToNearestEdge(rect.left, rect.top, true);
+    } else {
+      // Prevent trailing synthetic click from hitting #aiFloatBackdrop right after opening
+      e.preventDefault();
+      e.stopPropagation();
+      setAiFloatingOverlayOpen(!State.aiOverlayOpen);
+    }
+  };
+
+  window.addEventListener("pointerup", endPointer);
+  window.addEventListener("pointercancel", (e) => {
+    if (activePointerId === null || e.pointerId !== activePointerId) return;
+    cleanupPointer(e.pointerId);
+  });
+
+  // Accessibility / keyboard fallback (deduped against pointerup)
+  fab.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (Date.now() - lastHandledAt < 420) return;
+    lastHandledAt = Date.now();
+    setAiFloatingOverlayOpen(!State.aiOverlayOpen);
+  });
+
+  window.addEventListener("resize", () => {
+    if (fab.style.left && fab.style.top) {
+      const curL = parseFloat(fab.style.left);
+      const curT = parseFloat(fab.style.top);
+      const snappedL = curL + FAB_SIZE / 2 < window.innerWidth / 2
+        ? EDGE_MARGIN : (window.innerWidth - FAB_SIZE - EDGE_MARGIN);
+      applyPos(snappedL, curT, false);
+    }
+  });
+}
+
+function updateAiAgentRunControls(status, statusMsg) {
+  State.aiSessionStatus = status || "IDLE";
+  const running = status === "RUNNING" || status === "AWAITING_APPROVAL";
+  const badgeText = running ? (statusMsg || status) : "Idle";
+  const badgeCls = "pill mono " + (status === "AWAITING_APPROVAL" ? "pill-amber" : (running ? "pill-blue" : "pill-muted"));
+
+  for (const id of ["aiAgentRunBadge", "aiFloatRunBadge"]) {
+    const b = document.getElementById(id);
+    if (b) { b.textContent = badgeText; b.className = badgeCls; }
+  }
+  for (const id of ["btnAiAgentStop", "btnAiFloatStop"]) {
+    const sb = document.getElementById(id);
+    if (sb) sb.style.display = running ? "inline-flex" : "none";
+  }
+  const sendBtn = document.getElementById("btnAiRunAgent");
+  if (sendBtn) {
+    sendBtn.disabled = running;
+    sendBtn.textContent = running ? "⏳ Working..." : "➤ Send";
+  }
+  const floatSend = document.getElementById("btnAiFloatSend");
+  if (floatSend) {
+    floatSend.disabled = running;
+    floatSend.textContent = running ? "⏳" : "➤";
+  }
+  updateAiChatHeadIndicators();
+}
+
+function buildAiChatTimelineHtml(items) {
+  if (!items.length) {
+    return `
+      <div class="ai-chat-welcome">
+        <strong>Interactive AI Coding Agent Ready</strong>
+        <div class="muted mt-8">Talk to me naturally like Claude Code. I can directly inspect files, create missing files, edit code with live diffs, download missing files/assets into your project, run Termux shell commands (<code>curl</code>, <code>wget</code>, <code>keytool</code>, <code>git</code>, <code>pkg</code>), and verify fixes with Gradle.</div>
+      </div>`;
+  }
+
+  return items.map(it => {
+    if (it.type === "user") {
+      const att = (it.attached_files || []).length ? `<div class="muted mono mt-8" style="font-size:11px">📎 ${it.attached_files.map(f => esc(f)).join(", ")}</div>` : "";
+      const bl = it.has_build_log ? `<div class="muted mt-8" style="font-size:11px">⚠ Attached Gradle build error log</div>` : "";
+      return `<div class="ai-msg-user">${esc(it.text || "")}${att}${bl}</div>`;
+    }
+    if (it.type === "thought") {
+      return `<div class="ai-msg-thought">💭 Step ${Number(it.step || 1)}: ${esc(it.text || "")}</div>`;
+    }
+    if (it.type === "system") {
+      return `<div class="ai-msg-system">${esc(it.text || "")}</div>`;
+    }
+    if (it.type === "error") {
+      return `<div class="ai-msg-error">❌ ${esc(it.text || "")}</div>`;
+    }
+    if (it.type === "tool") {
+      const st = String(it.status || "RUNNING");
+      const cls = st === "DONE" ? "done" : (st === "ERROR" || st === "REJECTED" ? "err" : (st === "AWAITING_APPROVAL" ? "awaiting" : ""));
+      const pillCls = st === "DONE" ? "pill-green" : (st === "ERROR" || st === "REJECTED" ? "pill-red" : (st === "AWAITING_APPROVAL" ? "pill-amber" : "pill-blue"));
+      const approvalBar = (st === "AWAITING_APPROVAL" && it.approval_id) ? `
+        <div class="toolbar-row mt-8">
+          <button type="button" class="btn btn-primary btn-xs" onclick="resolveAiToolApproval('${esc(it.approval_id)}', true)">✅ Approve &amp; Run</button>
+          <button type="button" class="btn btn-danger btn-xs" onclick="resolveAiToolApproval('${esc(it.approval_id)}', false)">✕ Reject</button>
+        </div>` : "";
+      const diffBlock = it.diff ? `<pre class="ai-diff-pre">${renderColoredDiffHtml(it.diff)}</pre>` : "";
+      const outBlock = it.output ? `<pre class="ai-tool-output">${esc(it.output)}</pre>` : "";
+      return `
+        <div class="ai-tool-card ${cls}">
+          <div class="ai-tool-head">
+            <span class="ai-tool-summary mono">${esc(it.summary || it.tool || "Tool")}</span>
+            <span class="pill ${pillCls}">${esc(st)}</span>
+          </div>
+          ${approvalBar}
+          ${diffBlock}
+          ${outBlock}
+        </div>`;
+    }
+    if (it.type === "assistant") {
+      const meta = (it.provider_name || it.model_id)
+        ? `<div class="muted mono" style="font-size:11px">✨ ${esc(it.provider_name || "AI")} · ${esc(it.model_id || "")}</div>` : "";
+      const actions = it.patch_batch_id ? `
+        <div class="toolbar-row mt-8">
+          <button type="button" class="btn btn-ghost btn-xs" onclick="rollbackAiTurnCheckpoint('${esc(it.patch_batch_id)}')">↩ Undo Turn (${Number(it.mutated_files || 0)} file(s))</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="setAiFloatingOverlayOpen(false); UI.switchView('build'); startBuild();">▶ Build APK</button>
+        </div>` : "";
+      return `
+        <div class="ai-msg-assistant">
+          ${meta}
+          <div class="ai-msg-body">${esc(it.text || "")}</div>
+          ${actions}
+        </div>`;
+    }
+    return "";
+  }).join("");
+}
+
+function renderAiChatThread() {
+  const html = buildAiChatTimelineHtml(State.aiSessionTimeline || []);
+  for (const id of ["aiChatThread", "aiFloatChatThread"]) {
+    const thread = document.getElementById(id);
+    if (!thread) continue;
+    thread.innerHTML = html;
+    thread.scrollTop = thread.scrollHeight;
+  }
+}
+
+async function maybeReloadEditorAfterAiMutation(timeline) {
+  if (!timeline || !timeline.length) return;
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    const it = timeline[i];
+    if (it && it.type === "assistant" && it.patch_batch_id) {
+      if (it.patch_batch_id !== State.aiLastReloadedBatchId) {
+        State.aiLastReloadedBatchId = it.patch_batch_id;
+        if (State.view === "editor") {
+          await loadFileExplorer();
+          if (State.activeFilePath) await openIdeFile(State.activeFilePath, false);
+        }
+      }
+      break;
+    }
+  }
+}
+
+function applyAiSessionSnapshot(r) {
+  if (!r || !r.ok) return;
+  State.aiSessionId = r.session_id || State.aiSessionId;
+  const nextTimeline = r.timeline || [];
+  const minimized = !State.aiOverlayOpen && State.view !== "ai";
+  if (minimized && nextTimeline.length > State.aiLastKnownTimelineLen) {
+    const newAsst = nextTimeline.slice(State.aiLastKnownTimelineLen).filter(x => x.type === "assistant").length;
+    if (newAsst > 0) State.aiFabUnreadCount += newAsst;
+  }
+  State.aiLastKnownTimelineLen = nextTimeline.length;
+  State.aiSessionTimeline = nextTimeline;
+  updateAiAgentRunControls(r.status || "IDLE", r.status_message || "");
+  renderAiChatThread();
+  if (r.status === "RUNNING" || r.status === "AWAITING_APPROVAL") {
+    ensureAiAgentPolling();
+  } else {
+    stopAiAgentPolling();
+    maybeReloadEditorAfterAiMutation(nextTimeline);
+  }
+}
+
+async function syncAiAgentSession() {
+  const activeProj = getActiveProject();
+  const pid = activeProj ? activeProj.id : "";
+  const r = await api("GET", `/api/ai/agent/session?session_id=${encodeURIComponent(State.aiSessionId || "")}&project_id=${encodeURIComponent(pid)}`);
+  applyAiSessionSnapshot(r);
+}
+
+function ensureAiAgentPolling() {
+  if (State.aiAgentPollTimer) return;
+  State.aiAgentPollTimer = setInterval(async () => {
+    await syncAiAgentSession();
+  }, 900);
+}
+
+function stopAiAgentPolling() {
+  if (State.aiAgentPollTimer) {
+    clearInterval(State.aiAgentPollTimer);
+    State.aiAgentPollTimer = null;
+  }
+}
+
+function handleLiveAiAgentEvent(ev) {
+  if (!ev) return;
+  if (ev.kind === "thinking") {
+    updateAiAgentRunControls("RUNNING", ev.message || ("Step " + ev.step + "..."));
+    return;
+  }
+  if (ev.kind === "run_done") {
+    syncAiAgentSession();
+    return;
+  }
+  // Upsert timeline item live for instant feedback
+  if (ev.id) {
+    const idx = State.aiSessionTimeline.findIndex(x => x.id === ev.id);
+    if (idx >= 0) State.aiSessionTimeline[idx] = ev;
+    else State.aiSessionTimeline.push(ev);
+    if (ev.kind === "approval_required") {
+      updateAiAgentRunControls("AWAITING_APPROVAL", "Approval required");
+    } else if (ev.kind === "tool_start") {
+      updateAiAgentRunControls("RUNNING", ev.summary || ev.tool);
+    }
+    renderAiChatThread();
+  }
+}
+
+async function sendAiAgentMessage(overrideText, overrideBuildLog, sourceInputId) {
+  const activeInputId = sourceInputId || (State.aiOverlayOpen ? "aiFloatPrompt" : "aiAgentPrompt");
+  const promptEl = document.getElementById(activeInputId) || document.getElementById("aiAgentPrompt");
+  const text = (overrideText !== undefined ? overrideText : (promptEl ? promptEl.value : "")).trim();
+  const buildLog = (overrideBuildLog !== undefined ? overrideBuildLog : State.aiPendingBuildLog).trim();
+  if (!text && !buildLog) return toast("Type a message or attach a build error first");
+
+  const activeProj = getActiveProject();
+  const modelEl = State.aiOverlayOpen ? document.getElementById("aiFloatModelQuick") : document.getElementById("aiAgentModelQuick");
+  const quickModel = (modelEl && modelEl.value) || "";
+  const approveEl = State.aiOverlayOpen ? document.getElementById("aiFloatAutoApprove") : document.getElementById("aiAgentAutoApprove");
+  const autoApprove = ((approveEl && approveEl.value) || "true") === "true";
+
+  if (promptEl && overrideText === undefined) promptEl.value = "";
+  const filesToSend = [...State.aiPendingAttachedFiles];
+  State.aiPendingBuildLog = "";
+  State.aiPendingAttachedFiles = [];
+  renderAiComposerAttachments();
+
+  updateAiAgentRunControls("RUNNING", "Starting agent...");
+  const r = await api("POST", "/api/ai/agent/send", {
+    session_id: State.aiSessionId || "",
+    project_id: activeProj ? activeProj.id : "",
+    message: text,
+    build_log: buildLog,
+    attached_files: filesToSend,
+    model_id: quickModel,
+    auto_approve: autoApprove
+  });
+  if (!r || !r.ok) {
+    updateAiAgentRunControls("IDLE", "Idle");
+    return toast((r && r.error) || "Could not start AI agent turn");
+  }
+  applyAiSessionSnapshot(r);
+}
+
+async function resolveAiToolApproval(approvalId, approve) {
+  const r = await api("POST", "/api/ai/agent/approve", {
+    session_id: State.aiSessionId,
+    approval_id: approvalId,
+    approve: !!approve
+  });
+  applyAiSessionSnapshot(r);
+}
+
+async function stopAiAgentTurn() {
+  if (!State.aiSessionId) return;
+  const r = await api("POST", "/api/ai/agent/cancel", { session_id: State.aiSessionId });
+  applyAiSessionSnapshot(r);
+  toast("AI agent stopped");
+}
+
+async function startNewAiAgentChat() {
+  const activeProj = getActiveProject();
+  const r = await api("POST", "/api/ai/agent/reset", {
+    session_id: State.aiSessionId || "",
+    project_id: activeProj ? activeProj.id : ""
+  });
+  applyAiSessionSnapshot(r);
+  toast("Started a fresh AI coding session");
+}
+
+async function rollbackAiTurnCheckpoint(batchId) {
+  const r = await api("POST", "/api/ai/agent/rollback", {
+    session_id: State.aiSessionId,
+    patch_batch_id: batchId
+  });
+  if (r && r.ok) {
+    toast(`Rolled back ${r.rolled_back_count} file(s)`);
+    await syncAiAgentSession();
+  } else {
+    toast((r && r.error) || "Rollback failed");
+  }
+}
+
+async function sendBuildFailureToAiAgent(autoRun) {
+  const preText = (document.getElementById("buildLogsPre") && document.getElementById("buildLogsPre").textContent) || "";
+  const errReport = (State.latestWhatWentWrong && State.latestWhatWentWrong.trim()) ? State.latestWhatWentWrong : preText;
+  document.getElementById("aiLogInput").value = errReport;
+  State.aiPendingBuildLog = errReport;
+  renderAiComposerAttachments();
+
+  // Open the floating AI overlay right on top of Build Center so logs stay visible behind it
+  if (State.view !== "ai") {
+    await setAiFloatingOverlayOpen(true);
+  } else {
+    UI.switchAiTab("agent");
+  }
+  if (autoRun) {
+    sendAiAgentMessage(
+      "Inspect the project and this build error, create or download any missing files via Termux if needed, apply surgical fixes, and verify the Gradle build.",
+      errReport
+    );
+  }
 }
 
 // ============================================================================
@@ -2842,8 +4514,12 @@ function statusPillClass(st) {
 // EVENT WIRING
 // ============================================================================
 document.addEventListener("DOMContentLoaded", async () => {
+  // Prevent recursive Studio-inside-iframe boot (which would exhaust WebView's 6-socket pool)
+  if (window.self !== window.top) {
+    document.body.innerHTML = `<div style="padding:24px;font-family:sans-serif;color:#e2e8f0;background:#0f172a;min-height:100vh;display:flex;align-items:center;justify-content:center;text-align:center">Hybrid APK Studio preview guard: nested studio iframe blocked.</div>`;
+    return;
+  }
   applyCustomThemeColors(loadStoredThemeColors(), false);
-  initVisualPalette();
 
   document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => UI.switchView(b.dataset.view)));
   document.getElementById("btnMenuToggle").onclick = (e) => {
@@ -2876,6 +4552,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (window.AndroidApkBuilder && window.AndroidApkBuilder.openTermuxTerminal) window.AndroidApkBuilder.openTermuxTerminal();
   };
   document.getElementById("globalProjectSelect").onchange = (e) => {
+    resetLivePreviewStateOnProjectSwitch();
     State.activeProjectId = e.target.value;
     State.activeFilePath = "";
     State.ideExpandedDirs = new Set();
@@ -2883,7 +4560,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     State.ghStageAllActive = false;
     UI.switchView(State.view);
   };
-  document.getElementById("btnQuickBuild").onclick = startBuild;
+  document.getElementById("btnQuickBuild").onclick = () => startBuild(false);
 
   // Projects actions
   document.getElementById("btnNewProject").onclick = () => UI.openCreateProjectModal();
@@ -2930,29 +4607,89 @@ document.addEventListener("DOMContentLoaded", async () => {
     else toast(r.error || "Git import failed");
   };
 
-  // Visual Builder
-  document.getElementById("vbScreenSelect").onchange = (e) => { State.activeScreenIdx = Number(e.target.value); State.selectedCompIdx = -1; renderVisualBuilder(); };
-  document.getElementById("btnVbAddScreen").onclick = () => {
-    const name = prompt("New Activity class name:", "DetailsActivity");
-    if (!name) return;
-    pushUndo();
-    State.visualSchema.screens.push({ id: "screen_" + Date.now(), name, layout_file: "activity_" + name.toLowerCase() + ".xml", components: [] });
-    State.activeScreenIdx = State.visualSchema.screens.length - 1;
-    renderVisualBuilder();
+  // Live Real App Preview Event Wiring (Auto-Loaded 9:16 Inline Sandbox + Full Screen)
+  document.getElementById("btnLpFullscreen").onclick = toggleInlineSandboxFullscreen;
+  document.getElementById("btnLpInstallOrLaunch").onclick = () => handleLivePreviewInstallOrLaunch(false);
+  document.getElementById("btnLpSplitLaunch").onclick = () => handleLivePreviewInstallOrLaunch(true);
+  document.getElementById("btnLpBuildReload").onclick = () => triggerLivePreviewBuildAndReload(true);
+  document.getElementById("btnLpResetSandbox").onclick = resetLivePreviewSandboxData;
+  document.getElementById("lpScreenSelect").onchange = (e) => {
+    State.lpSelectedScreen = e.target.value;
+    renderLivePreviewViewport(true);
+    logLivePreviewEvent("Switched preview screen -> " + e.target.value);
   };
-  document.getElementById("btnVbUndo").onclick = () => {
-    if (!State.undoStack.length) return;
-    State.redoStack.push(JSON.stringify(State.visualSchema));
-    State.visualSchema = JSON.parse(State.undoStack.pop());
-    renderVisualBuilder();
+  document.getElementById("lpDevicePreset").onchange = (e) => {
+    State.lpDevicePreset = e.target.value;
+    applyLivePreviewFrameStyle();
+    scheduleInlineSandboxBoundsSync();
   };
-  document.getElementById("btnVbRedo").onclick = () => {
-    if (!State.redoStack.length) return;
-    State.undoStack.push(JSON.stringify(State.visualSchema));
-    State.visualSchema = JSON.parse(State.redoStack.pop());
-    renderVisualBuilder();
+  document.getElementById("btnLpRotate").onclick = () => {
+    State.lpLandscape = !State.lpLandscape;
+    applyLivePreviewFrameStyle();
+    scheduleInlineSandboxBoundsSync();
   };
-  document.getElementById("btnVbSyncCode").onclick = () => syncVisualToCode(false);
+  document.getElementById("btnLpThemeToggle").onclick = () => {
+    State.lpAppLight = !State.lpAppLight;
+    applyLivePreviewFrameStyle();
+  };
+  document.getElementById("btnLpAutoSync").onclick = function () {
+    State.lpAutoSync = !State.lpAutoSync;
+    this.classList.toggle("active-toggle", State.lpAutoSync);
+    this.textContent = State.lpAutoSync ? "● Live" : "○ Paused";
+    if (State.lpAutoSync) ensureLivePreviewAutoSync();
+    else stopLivePreviewAutoSync();
+  };
+  document.getElementById("btnLpRefreshNow").onclick = () => {
+    loadLivePreview(false, true);
+    toast("Live Preview reloaded");
+  };
+  document.getElementById("btnLpNavBack").onclick = () => {
+    if (window.AndroidApkBuilder && typeof window.AndroidApkBuilder.inlineSandboxGoBack === "function") {
+      window.AndroidApkBuilder.inlineSandboxGoBack();
+    }
+    logLivePreviewEvent("App Back pressed");
+  };
+  document.getElementById("btnLpNavHome").onclick = () => {
+    if (window.AndroidApkBuilder && typeof window.AndroidApkBuilder.inlineSandboxRestart === "function") {
+      window.AndroidApkBuilder.inlineSandboxRestart();
+    } else {
+      renderLivePreviewViewport(true);
+    }
+    logLivePreviewEvent("Restarted live app");
+  };
+  document.getElementById("btnLpNavRecents").onclick = toggleInlineSandboxFullscreen;
+
+  // Keep embedded 9:16 native sandbox synced with scroll & viewport resize
+  const lpMainScroll = document.getElementById("mainContent");
+  if (lpMainScroll) {
+    lpMainScroll.addEventListener("scroll", scheduleInlineSandboxBoundsSync, { passive: true });
+  }
+  window.addEventListener("scroll", scheduleInlineSandboxBoundsSync, { passive: true });
+  window.addEventListener("resize", scheduleInlineSandboxBoundsSync);
+  const lpVpObsTarget = document.getElementById("lpAppViewport");
+  if (lpVpObsTarget && typeof ResizeObserver === "function") {
+    new ResizeObserver(scheduleInlineSandboxBoundsSync).observe(lpVpObsTarget);
+  }
+  document.getElementById("btnLpAdbHotInstall").onclick = runAdbSilentInstallAndLaunch;
+  document.getElementById("btnLpAppInfo").onclick = () => {
+    const pkg = State.lpData && State.lpData.package_name;
+    if (!pkg) return toast("No package detected");
+    if (window.AndroidApkBuilder && window.AndroidApkBuilder.openAppSystemSettings) {
+      window.AndroidApkBuilder.openAppSystemSettings(pkg);
+    } else toast("App Info requires running on Android device");
+  };
+  document.getElementById("btnLpUninstall").onclick = () => {
+    const pkg = State.lpData && State.lpData.package_name;
+    if (!pkg) return toast("No package detected");
+    if (window.AndroidApkBuilder && window.AndroidApkBuilder.uninstallApp) {
+      window.AndroidApkBuilder.uninstallApp(pkg);
+    } else toast("Uninstall requires running on Android device");
+  };
+  document.getElementById("btnLpRefreshLogcat").onclick = refreshLivePreviewLogcat;
+  document.getElementById("btnLpClearLogcat").onclick = () => {
+    State.lpRuntimeEvents = [];
+    document.getElementById("lpRuntimeLogPre").textContent = "Cleared.";
+  };
 
   // Code Editor — Containerless Flow, 2D Scroll, Pinch Zoom & Compact Search Toggle
   initIdePinchAndScroll();
@@ -3083,7 +4820,27 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Build Center
   document.getElementById("btnAnalyzeReqs").onclick = analyzeRequirementsOnly;
-  document.getElementById("btnStartBuild").onclick = startBuild;
+  document.getElementById("btnStartBuild").onclick = () => startBuild(false);
+  document.getElementById("btnRetryWithGradle").onclick = () => {
+    const modeSel = document.getElementById("buildExecModeSelect");
+    if (modeSel) modeSel.value = "gradle";
+    startBuild(true);
+  };
+  document.getElementById("buildScriptSelect").onchange = () => {
+    const active = getSelectedBuildScriptObj();
+    const argsInp = document.getElementById("buildScriptArgsInput");
+    if (argsInp && active) argsInp.value = active.suggested_args || "";
+    updateSelectedBuildScriptDetails();
+  };
+  document.getElementById("btnTrustBuildScript").onclick = trustAndUseSelectedBuildScript;
+  document.getElementById("btnRevokeBuildScript").onclick = revokeSelectedBuildScriptTrust;
+  document.getElementById("btnInspectBuildScript").onclick = async () => {
+    const active = getSelectedBuildScriptObj();
+    if (!active) return;
+    UI.switchView("editor");
+    await loadFileExplorer();
+    await openIdeFile(active.path, false);
+  };
   document.getElementById("btnCancelBuild").onclick = async () => {
     if (!State.activeBuildJobId) return;
     await api("POST", `/api/builds/${State.activeBuildJobId}/cancel`, {});
@@ -3105,6 +4862,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("buildHistoryHeader").onkeydown = (e) => {
     if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleHistory(); }
   };
+  const clearHistBtn = document.getElementById("btnClearBuildHistory");
+  clearHistBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+  clearHistBtn.onclick = clearAllBuildHistoryAndApks;
 
   // End-to-End Real-Time Build Logs & Direct "What Went Wrong" Copy
   const copyWhatWentWrongHandler = async (btnEl) => {
@@ -3149,12 +4909,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     updateWhatWentWrongPanel("");
   };
 
-  document.getElementById("btnDiagnoseBuildLog").onclick = () => {
-    const preText = document.getElementById("buildLogsPre").textContent;
-    document.getElementById("aiLogInput").value = State.latestWhatWentWrong || preText;
-    UI.switchView("ai");
-    document.getElementById("btnAiDiagnose").click();
-  };
+  document.getElementById("btnDiagnoseBuildLog").onclick = () => sendBuildFailureToAiAgent(false);
+  document.getElementById("btnFixWithAi").onclick = () => sendBuildFailureToAiAgent(true);
 
   // Resource Manager
   document.getElementById("rmSearchInput").oninput = renderResourceTable;
@@ -3210,7 +4966,135 @@ document.addEventListener("DOMContentLoaded", async () => {
     reader.readAsDataURL(f);
   };
 
-  // AI Assistant
+  // AI Assistant — Tabs, Multi-Provider Config, Live Model Fetching & Coding/Fix Agent
+  document.querySelectorAll("[data-ai-tab]").forEach(btn => {
+    btn.addEventListener("click", () => UI.switchAiTab(btn.dataset.aiTab));
+  });
+  document.getElementById("btnAiQuickOpenConfig").onclick = () => UI.switchAiTab("config");
+  document.getElementById("aiApiKeyInput").addEventListener("input", handleAiKeyLivePreview);
+  document.getElementById("aiProviderSelect").onchange = (e) => {
+    const p = e.target.value;
+    const pill = document.getElementById("aiLiveDetectPill");
+    if (p === "auto") {
+      handleAiKeyLivePreview();
+      return;
+    }
+    const info = AI_PROVIDER_DEFAULTS[p];
+    if (info) {
+      if (pill) pill.textContent = info.name;
+      if (info.baseUrl) document.getElementById("aiBaseUrlInput").value = info.baseUrl;
+    }
+  };
+  document.getElementById("aiModelFilter").addEventListener("input", () => renderAiModelsDropdowns());
+  document.getElementById("aiModelSelect").onchange = (e) => {
+    if (e.target.value) document.getElementById("aiModelCustomInput").value = e.target.value;
+  };
+  document.getElementById("btnAiDetectFetchModels").onclick = () => detectAndFetchAiModels(false);
+  document.getElementById("btnAiSaveConfig").onclick = saveAiConfigAndFetch;
+  document.getElementById("btnAiDisconnect").onclick = disconnectAiConfigAction;
+  document.getElementById("btnAiAttachCurrentFile").onclick = () => {
+    if (!State.activeFilePath) return toast("Open a file in Code Editor first");
+    if (!State.aiPendingAttachedFiles.includes(State.activeFilePath)) {
+      State.aiPendingAttachedFiles.push(State.activeFilePath);
+    }
+    renderAiComposerAttachments();
+    toast("Attached " + State.activeFilePath);
+  };
+  document.getElementById("btnAiLoadLatestBuildErr").onclick = () => {
+    const preText = (document.getElementById("buildLogsPre") && document.getElementById("buildLogsPre").textContent) || "";
+    const txt = (State.latestWhatWentWrong && State.latestWhatWentWrong.trim()) ? State.latestWhatWentWrong : preText;
+    if (!txt || txt === "No build logs yet.") return toast("No build log available yet");
+    State.aiPendingBuildLog = txt;
+    renderAiComposerAttachments();
+    toast("Attached latest build error log");
+  };
+  document.getElementById("btnAiQuickFixMissing").onclick = () => {
+    sendAiAgentMessage("Inspect the project directory and build files, identify any missing required files or resources, create them or download them using Termux/download_file into the project, and verify with Gradle.");
+  };
+  document.getElementById("btnAiQuickVerifyGradle").onclick = () => {
+    sendAiAgentMessage("Run Gradle verification on the active project, diagnose any failures, fix them directly in the project files, and re-verify until it passes.");
+  };
+  document.getElementById("btnAiRunAgent").onclick = () => sendAiAgentMessage();
+  document.getElementById("aiAgentPrompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendAiAgentMessage();
+    }
+  });
+  document.getElementById("btnAiAgentStop").onclick = stopAiAgentTurn;
+  document.getElementById("btnAiAgentNewChat").onclick = startNewAiAgentChat;
+  document.getElementById("btnAiSendDiagToAgent").onclick = () => {
+    State.aiPendingBuildLog = document.getElementById("aiLogInput").value;
+    renderAiComposerAttachments();
+    UI.switchAiTab("agent");
+  };
+
+  // Floating AI Chat Head & Overlay Session Event Wiring (2-way synced with full AI view)
+  initDraggableAiChatHead();
+  const aiFloatBackdrop = document.getElementById("aiFloatBackdrop");
+  const closeAiFloatOnBackdrop = (e) => {
+    if (!State.aiOverlayOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Ignore trailing synthetic click / stray touch right after opening the overlay
+    if (Date.now() - State.aiOverlayOpenedAt < 400) return;
+    setAiFloatingOverlayOpen(false);
+  };
+  aiFloatBackdrop.addEventListener("pointerdown", closeAiFloatOnBackdrop);
+  aiFloatBackdrop.addEventListener("click", closeAiFloatOnBackdrop);
+  document.getElementById("btnAiFloatClose").onclick = (e) => {
+    e.stopPropagation();
+    setAiFloatingOverlayOpen(false);
+  };
+  document.getElementById("btnAiFloatExpand").onclick = toggleAiFloatingOverlayExpanded;
+  document.getElementById("btnAiFloatFullView").onclick = () => {
+    setAiFloatingOverlayOpen(false);
+    State.aiTab = "agent";
+    UI.switchView("ai");
+    UI.switchAiTab("agent");
+  };
+  document.getElementById("btnAiFloatConfig").onclick = () => {
+    setAiFloatingOverlayOpen(false);
+    State.aiTab = "config";
+    UI.switchView("ai");
+    UI.switchAiTab("config");
+  };
+  document.getElementById("aiFloatAutoApprove").onchange = (e) => {
+    const fullSel = document.getElementById("aiAgentAutoApprove");
+    if (fullSel) fullSel.value = e.target.value;
+  };
+  document.getElementById("aiAgentAutoApprove").onchange = (e) => {
+    const floatSel = document.getElementById("aiFloatAutoApprove");
+    if (floatSel) floatSel.value = e.target.value;
+  };
+  document.getElementById("aiFloatModelQuick").onchange = (e) => {
+    const fullSel = document.getElementById("aiAgentModelQuick");
+    if (fullSel) fullSel.value = e.target.value;
+  };
+  document.getElementById("aiAgentModelQuick").onchange = (e) => {
+    const floatSel = document.getElementById("aiFloatModelQuick");
+    if (floatSel) floatSel.value = e.target.value;
+  };
+  document.getElementById("btnAiFloatStop").onclick = stopAiAgentTurn;
+  document.getElementById("btnAiFloatNewChat").onclick = startNewAiAgentChat;
+  document.getElementById("btnAiFloatAttachFile").onclick = () => document.getElementById("btnAiAttachCurrentFile").click();
+  document.getElementById("btnAiFloatLoadBuildErr").onclick = () => document.getElementById("btnAiLoadLatestBuildErr").click();
+  document.getElementById("btnAiFloatFixMissing").onclick = () => document.getElementById("btnAiQuickFixMissing").click();
+  document.getElementById("btnAiFloatVerify").onclick = () => document.getElementById("btnAiQuickVerifyGradle").click();
+  document.getElementById("btnAiFloatSend").onclick = () => sendAiAgentMessage(undefined, undefined, "aiFloatPrompt");
+  document.getElementById("aiFloatPrompt").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendAiAgentMessage(undefined, undefined, "aiFloatPrompt");
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && State.aiOverlayOpen) {
+      setAiFloatingOverlayOpen(false);
+    }
+  });
+
+  // AI Assistant — Generator & Diagnostics
   document.getElementById("btnAiGenerate").onclick = async () => {
     const prompt = document.getElementById("aiPromptInput").value.trim();
     if (!prompt) return toast("Describe the Android app you want to generate");
@@ -3226,7 +5110,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         <div class="muted mt-8">Detected: JDK ${esc(mf.java?.required_version)} · Gradle ${esc(mf.gradle?.required_version)} · SDK ${mf.android_sdk?.compile_sdk} · Cached: ${(mf.cached_resources || []).length} · Missing: ${(mf.missing_resources || []).length}</div>
         <div class="toolbar-row mt-8">
           <button class="btn btn-primary btn-xs" onclick="UI.switchView('build')">Review Build Preparation</button>
-          <button class="btn btn-secondary btn-xs" onclick="UI.switchView('visual')">Open in Visual Builder</button>
+          <button class="btn btn-secondary btn-xs" onclick="UI.switchView('preview')">📱 Open Live Preview</button>
         </div>
       </div>`;
   };
@@ -3452,6 +5336,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   await loadProjects();
   refreshBackgroundProtectionUi();
   refreshGithubStatusBadgeQuietly();
+  refreshAiStatusQuietly();
+  updateAiChatHeadVisibility();
 
   const initialHash = (window.location.hash || "").replace(/^#/, "");
   const hasBgBuild = await syncActiveBackgroundBuild(!initialHash);

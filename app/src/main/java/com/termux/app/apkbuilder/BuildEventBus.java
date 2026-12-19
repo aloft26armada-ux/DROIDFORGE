@@ -172,4 +172,18 @@ public final class BuildEventBus {
         } catch (Exception ignored) {
         }
     }
+
+    public static void publishAiAgentEvent(@NonNull String sessionId,
+                                           @NonNull String ownerId,
+                                           @NonNull String kind,
+                                           @NonNull JSONObject data) {
+        try {
+            JSONObject obj = new JSONObject(data.toString());
+            obj.put("session_id", sessionId);
+            obj.put("owner_id", ownerId);
+            obj.put("kind", kind);
+            publish("ai_agent_event", obj);
+        } catch (Exception ignored) {
+        }
+    }
 }

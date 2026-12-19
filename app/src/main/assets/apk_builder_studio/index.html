@@ -28,7 +28,7 @@
       <nav class="nav-list" id="desktopNav">
         <button class="nav-item active" data-view="dashboard"><span>📊</span> Dashboard</button>
         <button class="nav-item" data-view="projects"><span>📁</span> Projects</button>
-        <button class="nav-item" data-view="visual"><span>🎨</span> Visual Builder</button>
+        <button class="nav-item" data-view="preview"><span>📱</span> Live Preview</button>
         <button class="nav-item" data-view="editor"><span>💻</span> Code Editor</button>
         <button class="nav-item" data-view="build"><span>⚙️</span> Build Center</button>
         <button class="nav-item" data-view="resources"><span>📦</span> Resource Manager</button>
@@ -122,9 +122,9 @@
                   <strong>+ New Android Project</strong>
                   <span>Kotlin / Java / Compose</span>
                 </button>
-                <button class="quick-tile" onclick="UI.switchView('visual')">
-                  <strong>Visual App Builder</strong>
-                  <span>Drag & drop 19 Android views</span>
+                <button class="quick-tile" onclick="UI.switchView('preview')">
+                  <strong>Live Real App Preview</strong>
+                  <span>Run natively &amp; live preview on device</span>
                 </button>
                 <button class="quick-tile" onclick="UI.switchView('build')">
                   <strong>Build Preparation & APK</strong>
@@ -391,43 +391,93 @@
           </div>
         </section>
 
-        <!-- 3. VISUAL BUILDER -->
-        <section class="view" id="view-visual">
-          <div class="toolbar-row">
-            <select id="vbScreenSelect" class="select-input compact"></select>
-            <button class="btn btn-secondary btn-sm" id="btnVbAddScreen">+ Screen</button>
-            <button class="btn btn-ghost btn-sm" id="btnVbUndo">↶ Undo</button>
-            <button class="btn btn-ghost btn-sm" id="btnVbRedo">↷ Redo</button>
-            <button class="btn btn-primary btn-sm" id="btnVbSyncCode">⚡ Generate XML & Sync Code</button>
+        <!-- 3. LIVE REAL APP PREVIEW (PHYSICAL DEVICE RUNTIME + INSTANT INTERACTIVE STAGE) -->
+        <section class="view" id="view-preview">
+          <!-- Real Physical Device Runtime Strip -->
+          <div class="gh-unified-bar" id="lpRuntimeBar">
+            <div class="gh-unified-top">
+              <div>
+                <div class="toolbar-row" style="gap:6px">
+                  <strong id="lpAppTitle">Live Real App Preview</strong>
+                  <span class="pill pill-muted mono" id="lpApkStatusPill">No APK</span>
+                  <span class="pill pill-muted mono" id="lpDeviceInstallPill">Checking device...</span>
+                </div>
+                <div class="muted mono mt-8" id="lpPackageSubtitle" style="font-size:11.5px">Select a project to preview and run natively on this physical device.</div>
+              </div>
+              <div class="toolbar-row" style="gap:6px">
+                <button type="button" class="btn btn-primary btn-sm" id="btnLpFullscreen" title="Expand live running app to Full Screen">⛶ Full Screen</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnLpBuildReload" title="Rebuild incremental Debug APK and auto-reload live preview">⚡ Rebuild Live</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnLpInstallOrLaunch" title="Optional: install APK onto device">📲 Install</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btnLpSplitLaunch" title="Launch installed app side-by-side in Android Split Screen">🪟 Split</button>
+              </div>
+            </div>
           </div>
 
-          <div class="vb-layout">
-            <!-- Component Palette (All 19 Components) -->
-            <div class="card vb-palette">
-              <h3>Components (19)</h3>
-              <div id="vbPaletteList" class="palette-grid"></div>
+          <div class="lp-layout mt-12">
+            <!-- Left / Main: Live Interactive Physical Device Stage -->
+            <div class="lp-stage-col">
+              <div class="toolbar-row lp-stage-controls">
+                <select id="lpScreenSelect" class="select-input compact" aria-label="Screen or Layout"></select>
+                <select id="lpDevicePreset" class="select-input build-select" aria-label="Device Ratio">
+                  <option value="phone">9:16 Phone</option>
+                  <option value="compact">9:16 Compact</option>
+                  <option value="tablet">3:4 Tablet</option>
+                </select>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnLpRotate" title="Rotate Portrait / Landscape">↻ Rotate</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnLpThemeToggle" title="Toggle App Light / Dark Preview">☀/☾</button>
+                <button type="button" class="btn btn-ghost btn-xs active-toggle" id="btnLpAutoSync" title="Auto-refresh preview on code edits &amp; builds">● Live</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnLpRefreshNow">↻</button>
+              </div>
+
+              <div class="lp-device-stage-wrap mt-8">
+                <div class="lp-device-frame" id="lpDeviceFrame">
+                  <!-- Real Android Status Bar -->
+                  <div class="lp-android-statusbar">
+                    <span class="mono" id="lpClockTime">09:41</span>
+                    <span class="lp-camera-dot"></span>
+                    <span class="mono">5G · 100%</span>
+                  </div>
+
+                  <!-- Live Interactive App Viewport -->
+                  <div class="lp-android-viewport" id="lpAppViewport">
+                    <div class="muted" style="padding:28px;text-align:center">Select a project to start Live Real App Preview.</div>
+                  </div>
+
+                  <!-- Real Android Navigation Bar -->
+                  <div class="lp-android-navbar">
+                    <button type="button" class="lp-nav-key" id="btnLpNavBack" title="App Back">◁</button>
+                    <button type="button" class="lp-nav-key" id="btnLpNavHome" title="Restart Live App">↻</button>
+                    <button type="button" class="lp-nav-key" id="btnLpNavRecents" title="Expand to Full Screen">⛶</button>
+                  </div>
+                </div>
+              </div>
             </div>
 
-            <!-- Android Phone Preview -->
-            <div class="card vb-stage">
-              <div class="card-head">
-                <h3>Android Phone Preview</h3>
-                <span class="pill pill-muted" id="vbLayoutFileLabel">activity_main.xml</span>
+            <!-- Right: Physical Device App Controls, Manifest & Live Logcat -->
+            <div class="lp-inspector-col">
+              <div class="card">
+                <div class="card-head">
+                  <h3>Physical Device Controls</h3>
+                  <span class="muted mono" id="lpDeviceModelLabel"></span>
+                </div>
+                <div class="toolbar-row">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnLpResetSandbox" title="Clear isolated sandbox app data &amp; SharedPreferences">🧹 Reset Sandbox Data</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnLpAdbHotInstall" title="Optional: silent install via Termux wireless ADB">⚡ ADB Install</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnLpAppInfo">ℹ App Info</button>
+                  <button type="button" class="btn btn-danger btn-xs" id="btnLpUninstall">🗑 Uninstall</button>
+                </div>
+                <div id="lpManifestMeta" class="mt-8 muted" style="font-size:12px"></div>
               </div>
-              <div class="phone-frame">
-                <div class="phone-notch"></div>
-                <div class="phone-screen" id="vbPhoneCanvas"></div>
-              </div>
-            </div>
 
-            <!-- Hierarchy & Properties -->
-            <div class="card vb-inspector">
-              <h3>Component Hierarchy</h3>
-              <div id="vbHierarchy" class="hierarchy-list"></div>
-              <hr class="sep" />
-              <h3>Layout Properties</h3>
-              <div id="vbPropsForm" class="props-form">
-                <p class="muted">Select a component in the phone preview to edit properties.</p>
+              <div class="card">
+                <div class="card-head">
+                  <h3>Live Runtime Events &amp; Device Logcat</h3>
+                  <div class="toolbar-row" style="gap:4px">
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnLpRefreshLogcat">↻ Logcat</button>
+                    <button type="button" class="btn btn-ghost btn-xs" id="btnLpClearLogcat">Clear</button>
+                  </div>
+                </div>
+                <pre id="lpRuntimeLogPre" class="console-pre lp-logcat-pre">Interact with the app or tap ↻ Logcat to inspect real device runtime output.</pre>
               </div>
             </div>
           </div>
@@ -535,6 +585,32 @@
               </div>
             </div>
 
+            <!-- Detected Project Build Script Strip (Read-Only Until Approved) -->
+            <div class="build-script-strip" id="buildScriptBanner" style="display:none">
+              <div class="build-script-top">
+                <div class="toolbar-row" style="gap:6px">
+                  <strong id="buildScriptTitle">📜 Build Script Detected</strong>
+                  <span class="pill pill-blue mono" id="buildScriptRolePill">FULL BUILD</span>
+                  <span class="pill pill-amber mono" id="buildScriptTrustPill">Unverified</span>
+                </div>
+                <div class="toolbar-row" style="gap:5px">
+                  <button type="button" class="btn btn-primary btn-xs" id="btnTrustBuildScript">✅ Trust &amp; Use</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btnInspectBuildScript">👁 Inspect</button>
+                  <button type="button" class="btn btn-danger btn-xs" id="btnRevokeBuildScript" style="display:none">Revoke</button>
+                </div>
+              </div>
+              <div class="build-script-controls mt-8">
+                <select id="buildScriptSelect" class="select-input build-select" aria-label="Detected Build Script"></select>
+                <select id="buildExecModeSelect" class="select-input build-select" aria-label="Build Execution Mode">
+                  <option value="gradle">⚙ Standard Gradle</option>
+                  <option value="script">📜 Run Build Script</option>
+                  <option value="prebuild_gradle">🔗 Pre-Build Script + Gradle</option>
+                </select>
+                <input id="buildScriptArgsInput" class="input mono build-script-args" placeholder="Script args (optional)..." autocomplete="off" />
+              </div>
+              <div id="buildScriptDetails" class="build-script-details mt-8"></div>
+            </div>
+
             <!-- Only shown if Android battery optimization restricts background builds -->
             <div class="bg-build-strip" id="buildBgStrip" style="display:none">
               <span class="muted" id="buildBgStripText"></span>
@@ -581,7 +657,11 @@
                   <strong>⚠ What Went Wrong</strong>
                   <span class="muted mono" id="wwwSubtitle"></span>
                 </div>
-                <button type="button" class="btn btn-danger btn-xs" id="btnCopyWhatWentWrong">📋 Copy Error</button>
+                <div class="toolbar-row" style="gap:6px">
+                  <button type="button" class="btn btn-secondary btn-xs" id="btnRetryWithGradle" style="display:none">⚙ Retry Gradle</button>
+                  <button type="button" class="btn btn-primary btn-xs" id="btnFixWithAi">✨ Fix With AI</button>
+                  <button type="button" class="btn btn-danger btn-xs" id="btnCopyWhatWentWrong">📋 Copy Error</button>
+                </div>
               </div>
               <pre id="whatWentWrongPre" class="www-pre"></pre>
             </div>
@@ -596,7 +676,10 @@
                 <span class="build-chevron" id="buildHistoryChevron">▸</span>
                 <span class="build-section-title">History</span>
               </div>
-              <span class="muted mono build-inline-meta" id="buildHistoryCount">0</span>
+              <div class="build-history-head-right">
+                <span class="muted mono build-inline-meta" id="buildHistoryCount">0</span>
+                <button type="button" class="btn btn-danger btn-xs" id="btnClearBuildHistory" title="Instantly delete all built APKs and build history">🗑 Clear All</button>
+              </div>
             </div>
             <div id="buildHistoryBody" class="history-body">
               <div id="buildHistoryList" class="list-stack"></div>
@@ -704,30 +787,176 @@
           </div>
         </section>
 
-        <!-- 9. AI ASSISTANT -->
+        <!-- 9. AI ASSISTANT (BUILD-AWARE CODING & FIX AGENT + MULTI-PROVIDER API & MODEL CONFIG) -->
         <section class="view" id="view-ai">
-          <div class="two-col">
-            <div class="card">
-              <div class="card-head"><h2>AI Natural-Language App Generator</h2></div>
-              <p class="muted">Describe your Android app. Generates real screens, XML layouts, Kotlin/Java source, and automatically runs requirement detection against the global cache.</p>
-              <textarea id="aiPromptInput" class="textarea mt-8" rows="5" placeholder="e.g. Build a shopping app with search bar, category tabs, featured deal card, product list, and checkout button in Kotlin"></textarea>
-              <div class="toolbar-row mt-8">
-                <select id="aiLangSelect" class="select-input compact">
-                  <option value="kotlin">Kotlin</option>
-                  <option value="java">Java</option>
-                </select>
-                <button class="btn btn-primary" id="btnAiGenerate">✨ Generate App & Detect Requirements</button>
+          <!-- Shared Live AI Status Bar -->
+          <div class="gh-unified-bar" id="aiUnifiedBar">
+            <div class="gh-unified-top">
+              <div class="gh-brand-head">
+                <div>
+                  <div class="toolbar-row" style="gap:6px">
+                    <strong>✨ AI Coding &amp; Debug Agent</strong>
+                    <span class="pill pill-red" id="aiStatusPill">No API Key</span>
+                    <span class="pill pill-blue mono" id="aiProviderPill">Provider: Auto</span>
+                  </div>
+                  <div class="muted" id="aiStatusSubtitle">Configure any AI API key — provider &amp; live models auto-detect automatically.</div>
+                </div>
               </div>
-              <div id="aiGenOutput" class="mt-12"></div>
+              <div class="toolbar-row">
+                <button type="button" class="btn btn-ghost btn-xs" id="btnAiQuickOpenConfig">🔑 API &amp; Model</button>
+              </div>
+            </div>
+            <div class="gh-unified-meta">
+              <span class="pill pill-muted mono" id="aiActiveModelPill">Model: Not selected</span>
+              <span class="muted mono" id="aiActiveProjectPill">Project: None</span>
+            </div>
+          </div>
+
+          <!-- Synchronized AI Inner Tabs -->
+          <div class="gh-inner-subnav" role="tablist">
+            <button type="button" class="settings-tab gh-subtab active" id="aiTabAgent" data-ai-tab="agent" role="tab" aria-selected="true">🧠 Coding &amp; Fix Agent</button>
+            <button type="button" class="settings-tab gh-subtab" id="aiTabConfig" data-ai-tab="config" role="tab" aria-selected="false">
+              <span>🔑 API Key &amp; Models</span>
+              <span class="dot dot-red" id="aiConfigTabDot"></span>
+            </button>
+            <button type="button" class="settings-tab gh-subtab" id="aiTabDiag" data-ai-tab="diag" role="tab" aria-selected="false">🩺 Build Diagnostics</button>
+            <button type="button" class="settings-tab gh-subtab" id="aiTabGen" data-ai-tab="gen" role="tab" aria-selected="false">✨ App Generator</button>
+          </div>
+
+          <!-- AI Tab 1: Claude Code-Style Interactive Autonomous Agent -->
+          <div class="card gh-tab-panel active" id="aiPanelAgent">
+            <div class="ai-cc-toolbar">
+              <div class="toolbar-row" style="gap:6px">
+                <select id="aiAgentAutoApprove" class="select-input build-select" title="Choose whether AI executes tools automatically or asks approval first">
+                  <option value="true">⚡ Auto-Run Tools (Claude Code)</option>
+                  <option value="false">🛡 Ask Approval Before Edits/Shell</option>
+                </select>
+                <select id="aiAgentModelQuick" class="select-input build-select" aria-label="Quick Model Selector">
+                  <option value="">Default configured model</option>
+                </select>
+              </div>
+              <div class="toolbar-row" style="gap:6px">
+                <span class="pill pill-muted mono" id="aiAgentRunBadge">Idle</span>
+                <button type="button" class="btn btn-danger btn-xs" id="btnAiAgentStop" style="display:none">■ Stop</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnAiAgentNewChat">+ New Chat</button>
+              </div>
             </div>
 
-            <div class="card">
-              <div class="card-head"><h2>AI Build Error Diagnostics</h2></div>
-              <p class="muted">Paste Gradle, Kotlin, Java, or AAPT2 XML build errors (or click AI Diagnose in Build Center) for structured fixes.</p>
-              <textarea id="aiLogInput" class="textarea mt-8" rows="5" placeholder="Paste build error output here..."></textarea>
-              <button class="btn btn-secondary mt-8" id="btnAiDiagnose">🩺 Analyze Build Errors</button>
-              <div id="aiDiagOutput" class="list-stack mt-12"></div>
+            <!-- Interactive Live Conversation & Tool Execution Feed -->
+            <div id="aiChatThread" class="ai-chat-thread mt-8">
+              <div class="ai-chat-welcome">
+                <strong>Interactive AI Coding Agent Ready</strong>
+                <div class="muted mt-8">Talk to me naturally like Claude Code. I can directly inspect files, create missing files, edit code with live diffs, download missing files/assets into your project, run Termux shell commands (<code>curl</code>, <code>wget</code>, <code>keytool</code>, <code>git</code>, <code>pkg</code>), and verify fixes with Gradle.</div>
+              </div>
             </div>
+
+            <!-- Attached Context Pills (Build Error / Editor Files) -->
+            <div id="aiComposerAttachments" class="toolbar-row mt-8" style="display:none"></div>
+
+            <!-- Quick Action Chips -->
+            <div class="toolbar-row ai-quick-chips mt-8">
+              <button type="button" class="btn btn-ghost btn-xs" id="btnAiLoadLatestBuildErr">📥 Attach Build Error</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnAiAttachCurrentFile">📎 Attach Editor File</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnAiQuickFixMissing">📦 Fix Missing Files</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnAiQuickVerifyGradle">⚙ Verify Build</button>
+            </div>
+
+            <!-- Interactive Multi-Turn Composer -->
+            <div class="ai-composer mt-8">
+              <textarea id="aiAgentPrompt" class="textarea ai-composer-input" rows="2" placeholder="Ask or instruct AI (e.g. 'Create the missing file, download the dependency in Termux, and verify the build')..."></textarea>
+              <button type="button" class="btn btn-primary btn-sm ai-send-btn" id="btnAiRunAgent">➤ Send</button>
+            </div>
+          </div>
+
+          <!-- AI Tab 2: Multi-Provider API Key & Auto-Fetched Model Configuration -->
+          <div class="card gh-tab-panel" id="aiPanelConfig" style="display:none">
+            <div class="card-head">
+              <div>
+                <h2>AI Provider, API Key &amp; Live Model Configuration</h2>
+                <div class="muted">Paste any API key (Gemini, OpenAI, Claude, OpenRouter, Groq, xAI, DeepSeek, Mistral, Together, Fireworks, Perplexity, or Custom) — provider &amp; models auto-detect.</div>
+              </div>
+            </div>
+
+            <div class="form-grid mt-12">
+              <div>
+                <label>API Key <span class="muted mono" id="aiKeyMaskedBadge"></span></label>
+                <input id="aiApiKeyInput" type="password" class="input" placeholder="Paste API key (AIza..., sk-ant-..., sk-..., sk-or-..., gsk_..., xai-...)" autocomplete="new-password" />
+                <div class="muted gh-hint" id="aiKeyDetectHint">Stored server-side with AES-256-GCM encryption. Never exposed in frontend code.</div>
+              </div>
+              <div>
+                <label>AI Provider <span class="pill pill-blue" id="aiLiveDetectPill" style="margin-left:6px">Auto-Detect</span></label>
+                <select id="aiProviderSelect" class="select-input">
+                  <option value="auto">✨ Auto-Detect from API Key</option>
+                  <option value="gemini">Google Gemini (AIza...)</option>
+                  <option value="openai">OpenAI (sk-...)</option>
+                  <option value="anthropic">Anthropic Claude (sk-ant-...)</option>
+                  <option value="openrouter">OpenRouter (sk-or-...)</option>
+                  <option value="groq">Groq (gsk_...)</option>
+                  <option value="xai">xAI Grok (xai-...)</option>
+                  <option value="deepseek">DeepSeek (sk-...)</option>
+                  <option value="mistral">Mistral AI</option>
+                  <option value="together">Together AI (tgp_v1_...)</option>
+                  <option value="fireworks">Fireworks AI (fw_...)</option>
+                  <option value="perplexity">Perplexity (pplx-...)</option>
+                  <option value="custom">Custom (OpenAI-Compatible)</option>
+                </select>
+              </div>
+              <div>
+                <label>API Base URL <span class="muted">(Auto-filled per provider)</span></label>
+                <input id="aiBaseUrlInput" class="input mono" placeholder="Auto-filled when provider is detected" autocomplete="off" />
+              </div>
+              <div>
+                <label>Model Filter</label>
+                <input id="aiModelFilter" class="input" placeholder="Search fetched models (e.g. pro, sonnet, coder, flash)..." autocomplete="off" />
+              </div>
+              <div>
+                <label>Fetched Models <span class="muted mono" id="aiModelsCountBadge">0 models</span></label>
+                <select id="aiModelSelect" class="select-input">
+                  <option value="">— Click Detect &amp; Fetch Models —</option>
+                </select>
+              </div>
+              <div>
+                <label>Selected / Custom Model ID</label>
+                <input id="aiModelCustomInput" class="input mono" placeholder="Auto-filled from model selector or type custom ID" autocomplete="off" />
+              </div>
+            </div>
+
+            <div class="toolbar-row mt-12">
+              <button type="button" class="btn btn-primary btn-sm" id="btnAiSaveConfig">💾 Save &amp; Fetch Models</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAiDetectFetchModels">🔍 Detect Provider &amp; Fetch Models</button>
+              <button type="button" class="btn btn-danger btn-sm" id="btnAiDisconnect">⏏ Remove API Key</button>
+            </div>
+
+            <div id="aiConfigStatusBox" class="gh-test-result mt-12" style="display:none"></div>
+          </div>
+
+          <!-- AI Tab 3: Build Error Diagnostics -->
+          <div class="card gh-tab-panel" id="aiPanelDiag" style="display:none">
+            <div class="card-head">
+              <div>
+                <h2>AI Build Error Diagnostics</h2>
+                <div class="muted">Paste Gradle, Kotlin, Java, or AAPT2 XML errors for instant structured diagnostics.</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-xs" id="btnAiSendDiagToAgent">🔧 Fix in Agent</button>
+            </div>
+            <textarea id="aiLogInput" class="textarea mt-8 mono" rows="6" placeholder="Paste build error output here..."></textarea>
+            <button type="button" class="btn btn-secondary mt-8" id="btnAiDiagnose">🩺 Analyze Build Errors</button>
+            <div id="aiDiagOutput" class="list-stack mt-12"></div>
+          </div>
+
+          <!-- AI Tab 4: Natural-Language App Generator -->
+          <div class="card gh-tab-panel" id="aiPanelGen" style="display:none">
+            <div class="card-head"><h2>AI Natural-Language App Generator</h2></div>
+            <p class="muted">Describe your Android app. Generates real screens, XML layouts, Kotlin/Java source, and automatically runs requirement detection against the global cache.</p>
+            <textarea id="aiPromptInput" class="textarea mt-8" rows="5" placeholder="e.g. Build a shopping app with search bar, category tabs, featured deal card, product list, and checkout button in Kotlin"></textarea>
+            <div class="toolbar-row mt-8">
+              <select id="aiLangSelect" class="select-input compact">
+                <option value="kotlin">Kotlin</option>
+                <option value="java">Java</option>
+              </select>
+              <button type="button" class="btn btn-primary" id="btnAiGenerate">✨ Generate App &amp; Detect Requirements</button>
+            </div>
+            <div id="aiGenOutput" class="mt-12"></div>
           </div>
         </section>
 
@@ -892,7 +1121,7 @@
       <nav class="bottom-nav mobile-only" id="mobileNav">
         <button class="bnav-btn active" data-view="dashboard"><span>📊</span>Home</button>
         <button class="bnav-btn" data-view="projects"><span>📁</span>Projects</button>
-        <button class="bnav-btn" data-view="visual"><span>🎨</span>Visual</button>
+        <button class="bnav-btn" data-view="preview"><span>📱</span>Preview</button>
         <button class="bnav-btn" data-view="editor"><span>💻</span>Code</button>
         <button class="bnav-btn" data-view="build"><span>⚙️</span>Build</button>
         <button class="bnav-btn" data-view="resources"><span>📦</span>Cache</button>
@@ -911,7 +1140,7 @@
         <div><label>App Name</label><input id="npName" class="input" placeholder="My Shopping App" /></div>
         <div><label>Package Identifier</label><input id="npPkg" class="input" placeholder="com.example.myshoppingapp" /></div>
         <div><label>Language</label><select id="npLang" class="select-input"><option value="kotlin">Kotlin</option><option value="java">Java</option></select></div>
-        <div><label>UI Framework</label><select id="npUi" class="select-input"><option value="xml">Android XML + Visual Builder</option><option value="compose">Jetpack Compose</option></select></div>
+        <div><label>UI Framework</label><select id="npUi" class="select-input"><option value="xml">Android XML Views</option><option value="compose">Jetpack Compose</option></select></div>
         <div><label>Compile SDK</label><input id="npSdk" type="number" class="input" value="35" /></div>
         <div><label>Java Version</label><select id="npJava" class="select-input"><option value="17">JDK 17</option><option value="21">JDK 21</option></select></div>
       </div>
@@ -921,6 +1150,74 @@
       </div>
     </div>
   </div>
+
+  <!-- Draggable Floating AI Assistant Chat Head -->
+  <button type="button" class="ai-chat-head" id="aiChatHeadFab" title="Open AI Assistant Overlay (drag to move)" aria-label="Open AI Assistant Overlay" aria-expanded="false">
+    <svg class="ai-fab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/>
+      <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>
+      <path d="M5 16l.6 1.4L7 18l-1.4.6L5 20l-.6-1.4L3 18l1.4-.6L5 16z"/>
+    </svg>
+    <span class="ai-fab-status-dot dot dot-red" id="aiFabStatusDot"></span>
+    <span class="ai-fab-badge" id="aiFabBadge" style="display:none">1</span>
+  </button>
+
+  <!-- Overlay Floating AI Chat Session -->
+  <div class="ai-float-backdrop" id="aiFloatBackdrop" aria-hidden="true"></div>
+  <aside class="ai-float-overlay" id="aiFloatingOverlay" role="dialog" aria-label="AI Assistant Floating Chat" aria-hidden="true">
+    <div class="ai-float-head">
+      <div class="ai-float-title-wrap">
+        <div class="toolbar-row" style="gap:6px">
+          <strong class="ai-float-title">✨ AI Assistant</strong>
+          <span class="pill pill-muted mono" id="aiFloatRunBadge">Idle</span>
+        </div>
+        <div class="muted mono ai-float-sub" id="aiFloatSub">Configure API key to connect</div>
+      </div>
+      <div class="ai-float-head-actions">
+        <button type="button" class="icon-btn ide-icon-sm" id="btnAiFloatConfig" title="AI API Key &amp; Models">🔑</button>
+        <button type="button" class="icon-btn ide-icon-sm" id="btnAiFloatExpand" title="Expand / Compact overlay">⛶</button>
+        <button type="button" class="icon-btn ide-icon-sm" id="btnAiFloatFullView" title="Open Full AI Assistant View">↗</button>
+        <button type="button" class="icon-btn ide-icon-sm" id="btnAiFloatClose" title="Minimize to Chat Head">✕</button>
+      </div>
+    </div>
+
+    <div class="ai-float-controls">
+      <select id="aiFloatAutoApprove" class="select-input build-select" title="Tool execution mode">
+        <option value="true">⚡ Auto-Run</option>
+        <option value="false">🛡 Ask Approval</option>
+      </select>
+      <select id="aiFloatModelQuick" class="select-input build-select" aria-label="Floating Model Override">
+        <option value="">Default model</option>
+      </select>
+      <button type="button" class="btn btn-danger btn-xs" id="btnAiFloatStop" style="display:none">■ Stop</button>
+      <button type="button" class="btn btn-ghost btn-xs" id="btnAiFloatNewChat">+ New</button>
+    </div>
+
+    <!-- Live Synchronized Conversation & Tool Execution Stream -->
+    <div id="aiFloatChatThread" class="ai-chat-thread ai-float-thread">
+      <div class="ai-chat-welcome">
+        <strong>Floating AI Assistant Ready</strong>
+        <div class="muted mt-8">Ask me anything while staying on your current screen. I can read/create/edit files, download missing assets, run Termux commands, and verify Gradle builds.</div>
+      </div>
+    </div>
+
+    <!-- Synced Context Attachments -->
+    <div id="aiFloatComposerAttachments" class="toolbar-row ai-float-attachments" style="display:none"></div>
+
+    <!-- Quick Context Chips -->
+    <div class="toolbar-row ai-quick-chips ai-float-chips">
+      <button type="button" class="btn btn-ghost btn-xs" id="btnAiFloatLoadBuildErr">📥 Build Err</button>
+      <button type="button" class="btn btn-ghost btn-xs" id="btnAiFloatAttachFile">📎 Open File</button>
+      <button type="button" class="btn btn-ghost btn-xs" id="btnAiFloatFixMissing">📦 Fix Missing</button>
+      <button type="button" class="btn btn-ghost btn-xs" id="btnAiFloatVerify">⚙ Verify</button>
+    </div>
+
+    <!-- Interactive Composer -->
+    <div class="ai-composer ai-float-composer">
+      <textarea id="aiFloatPrompt" class="textarea ai-composer-input" rows="2" placeholder="Message AI Assistant (Enter to send)..."></textarea>
+      <button type="button" class="btn btn-primary btn-sm ai-send-btn" id="btnAiFloatSend">➤</button>
+    </div>
+  </aside>
 
   <div id="toast" class="toast"></div>
   <script src="/app.js"></script>

@@ -23,7 +23,7 @@ import java.util.List;
 public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
 
     public static final String DB_NAME = "hybrid_apk_builder_v1.db";
-    private static final int DB_VERSION = 2;
+    private static final int DB_VERSION = 3;
     public static final String DEFAULT_OWNER_ID = "local_developer";
 
     private static volatile ApkBuilderDatabaseHelper sInstance;
@@ -120,6 +120,20 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
             "default_commit_message TEXT NOT NULL DEFAULT 'Update project files from Hybrid APK Studio', " +
             "author_name TEXT NOT NULL DEFAULT '', " +
             "author_email TEXT NOT NULL DEFAULT '', " +
+            "last_tested_at INTEGER NOT NULL DEFAULT 0, " +
+            "last_test_status TEXT NOT NULL DEFAULT '', " +
+            "updated_at INTEGER NOT NULL)");
+
+        db.execSQL("CREATE TABLE IF NOT EXISTS AI_CONFIG (" +
+            "owner_id TEXT PRIMARY KEY, " +
+            "connected INTEGER NOT NULL DEFAULT 0, " +
+            "provider TEXT NOT NULL DEFAULT 'auto', " +
+            "base_url TEXT NOT NULL DEFAULT '', " +
+            "api_key_encrypted TEXT NOT NULL DEFAULT '', " +
+            "api_key_iv TEXT NOT NULL DEFAULT '', " +
+            "api_key_masked TEXT NOT NULL DEFAULT '', " +
+            "model_id TEXT NOT NULL DEFAULT '', " +
+            "cached_models_json TEXT NOT NULL DEFAULT '[]', " +
             "last_tested_at INTEGER NOT NULL DEFAULT 0, " +
             "last_test_status TEXT NOT NULL DEFAULT '', " +
             "updated_at INTEGER NOT NULL)");
@@ -302,6 +316,23 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
             while (c.moveToNext()) out.add(buildJobFromCursor(c, false));
         }
         return out;
+    }
+
+    public boolean deleteBuildJob(@NonNull String buildJobId, @NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            int removed = db.delete("BUILD_JOB", "id=? AND owner_id=?", new String[]{buildJobId, ownerId});
+            if (removed > 0) {
+                db.delete("BUILD_REQUIREMENT", "build_job_id=?", new String[]{buildJobId});
+                db.delete("CACHE_USAGE", "build_job_id=?", new String[]{buildJobId});
+                db.delete("BUILD_ARTIFACT", "build_job_id=? AND owner_id=?", new String[]{buildJobId, ownerId});
+            }
+            db.setTransactionSuccessful();
+            return removed > 0;
+        } finally {
+            db.endTransaction();
+        }
     }
 
     @NonNull
@@ -726,6 +757,58 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
     public boolean deleteGithubConfig(@NonNull String ownerId) {
         SQLiteDatabase db = getWritableDatabase();
         return db.delete("GITHUB_CONFIG", "owner_id=?", new String[]{ownerId}) > 0;
+    }
+
+    public void upsertAiConfig(@NonNull JSONObject cfg) {
+        SQLiteDatabase db = getWritableDatabase();
+        ContentValues cv = new ContentValues();
+        long now = System.currentTimeMillis();
+        cv.put("owner_id", cfg.optString("owner_id", DEFAULT_OWNER_ID));
+        cv.put("connected", cfg.optBoolean("connected", false) ? 1 : 0);
+        cv.put("provider", cfg.optString("provider", "auto"));
+        cv.put("base_url", cfg.optString("base_url", ""));
+        cv.put("api_key_encrypted", cfg.optString("api_key_encrypted", ""));
+        cv.put("api_key_iv", cfg.optString("api_key_iv", ""));
+        cv.put("api_key_masked", cfg.optString("api_key_masked", ""));
+        cv.put("model_id", cfg.optString("model_id", ""));
+        cv.put("cached_models_json", cfg.optString("cached_models_json", "[]"));
+        cv.put("last_tested_at", cfg.optLong("last_tested_at", 0L));
+        cv.put("last_test_status", cfg.optString("last_test_status", ""));
+        cv.put("updated_at", cfg.optLong("updated_at", now));
+        db.insertWithOnConflict("AI_CONFIG", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    @Nullable
+    public JSONObject getAiConfigRaw(@NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("AI_CONFIG", null, "owner_id=?",
+                new String[]{ownerId}, null, null, null)) {
+            if (c.moveToFirst()) {
+                JSONObject obj = new JSONObject();
+                try {
+                    obj.put("owner_id", c.getString(c.getColumnIndexOrThrow("owner_id")));
+                    obj.put("connected", c.getInt(c.getColumnIndexOrThrow("connected")) == 1);
+                    obj.put("provider", c.getString(c.getColumnIndexOrThrow("provider")));
+                    obj.put("base_url", c.getString(c.getColumnIndexOrThrow("base_url")));
+                    obj.put("api_key_encrypted", c.getString(c.getColumnIndexOrThrow("api_key_encrypted")));
+                    obj.put("api_key_iv", c.getString(c.getColumnIndexOrThrow("api_key_iv")));
+                    obj.put("api_key_masked", c.getString(c.getColumnIndexOrThrow("api_key_masked")));
+                    obj.put("model_id", c.getString(c.getColumnIndexOrThrow("model_id")));
+                    obj.put("cached_models_json", c.getString(c.getColumnIndexOrThrow("cached_models_json")));
+                    obj.put("last_tested_at", c.getLong(c.getColumnIndexOrThrow("last_tested_at")));
+                    obj.put("last_test_status", c.getString(c.getColumnIndexOrThrow("last_test_status")));
+                    obj.put("updated_at", c.getLong(c.getColumnIndexOrThrow("updated_at")));
+                } catch (Exception ignored) {
+                }
+                return obj;
+            }
+        }
+        return null;
+    }
+
+    public boolean deleteAiConfig(@NonNull String ownerId) {
+        SQLiteDatabase db = getWritableDatabase();
+        return db.delete("AI_CONFIG", "owner_id=?", new String[]{ownerId}) > 0;
     }
 
     @NonNull
