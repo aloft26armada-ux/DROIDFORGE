@@ -1063,7 +1063,7 @@ public final class AiAppAssistantEngine {
 
     @NonNull
     private static String buildStrictCodingAgentSystemPrompt(@NonNull String mode) {
-        return "You are the Build-Aware Android Coding & Debugging Agent inside Hybrid APK Studio.\n"
+        return "You are the Build-Aware Android Coding & Debugging Agent inside GitForge Studio.\n"
             + "MANDATORY BEHAVIORS FOR PRECISE CODING & FIXING:\n"
             + "1. Inspect provided project files carefully. NEVER invent APIs, package names, or symbols not grounded in Android SDK / provided code.\n"
             + "2. Diagnose root causes (do not silence exceptions, delete tests, or apply symptom band-aids).\n"
@@ -1286,7 +1286,7 @@ public final class AiAppAssistantEngine {
         hdrs.put("Content-Type", "application/json; charset=utf-8");
         hdrs.put("Authorization", "Bearer " + apiKey);
         if ("openrouter".equals(spec.id)) {
-            hdrs.put("X-Title", "Hybrid APK Studio");
+            hdrs.put("X-Title", "GitForge Studio");
         }
         HttpResponse resp = mHttp.request("POST", url, hdrs, body.toString());
         if (resp.statusCode < 200 || resp.statusCode >= 300) {
@@ -1411,7 +1411,7 @@ public final class AiAppAssistantEngine {
             Map<String, String> hdrs = new HashMap<>();
             hdrs.put("Content-Type", "application/json; charset=utf-8");
             hdrs.put("Authorization", "Bearer " + apiKey);
-            if ("openrouter".equals(spec.id)) hdrs.put("X-Title", "Hybrid APK Studio");
+            if ("openrouter".equals(spec.id)) hdrs.put("X-Title", "GitForge Studio");
             HttpResponse resp = mHttp.request("POST", url, hdrs, body.toString());
             if (resp.statusCode < 200 || resp.statusCode >= 300) {
                 throw new IOException(extractProviderError(resp, spec.displayName, apiKey));
@@ -1573,10 +1573,10 @@ public final class AiAppAssistantEngine {
     private static String suggestFixForMessage(@NonNull String msg) {
         String l = msg.toLowerCase(Locale.US);
         if (l.contains("unable to find library -lc++_shared")) {
-            return "Termux clang++ emitted -lc++_shared under -static-libstdc++ (APP_STL := c++_static). Hybrid APK Builder's V4 NDK bridge translates -static-libstdc++ to -nostdlib++ + NDK libc++_static.a & libc++abi.a automatically.";
+            return "Termux clang++ emitted -lc++_shared under -static-libstdc++ (APP_STL := c++_static). GitForge Studio's V4 NDK bridge translates -static-libstdc++ to -nostdlib++ + NDK libc++_static.a & libc++abi.a automatically.";
         }
         if (l.contains("exec format error") && (l.contains("linux-x86_64") || l.contains("ndk"))) {
-            return "The Android NDK contains x86_64 host binaries (make/clang/lld). Hybrid APK Builder automatically bridges these to ARM64 Termux tools (make, clang, lld, llvm) — ensure those packages are installed and retry.";
+            return "The Android NDK contains x86_64 host binaries (make/clang/lld). GitForge Studio automatically bridges these to ARM64 Termux tools (make, clang, lld, llvm) — ensure those packages are installed and retry.";
         }
         if (l.contains("expected reference but got")) {
             return "Define a named <color name=\"...\"> in res/values/colors.xml and reference it with @color/... instead of a raw hex literal.";

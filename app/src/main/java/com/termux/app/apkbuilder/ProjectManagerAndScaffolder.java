@@ -342,7 +342,7 @@ public final class ProjectManagerAndScaffolder {
         JSONArray comps = new JSONArray();
         comps.put(makeComponent("toolbar_main", "Toolbar", appName, "match_parent", "wrap_content"));
         comps.put(makeComponent("card_hero", "Card", "Welcome to " + appName, "match_parent", "wrap_content"));
-        comps.put(makeComponent("txt_headline", "Text", appName + " — Built with Hybrid APK Studio", "match_parent", "wrap_content"));
+        comps.put(makeComponent("txt_headline", "Text", appName + " — Built with GitForge Studio", "match_parent", "wrap_content"));
         if ("webview_hybrid".equals(templateId)) {
             comps.put(makeComponent("webview_main", "WebView", "https://developer.android.com", "match_parent", "420dp"));
         } else if ("material_dashboard".equals(templateId)) {
@@ -906,7 +906,8 @@ public final class ProjectManagerAndScaffolder {
         String norm = nameOrPath.replace('\\', '/').toLowerCase(Locale.US);
         // Never treat files inside private signing directories as public debug keystores
         if (norm.startsWith(".signing/") || norm.contains("/.signing/")
-                || norm.contains("apkbuilder_private_keys/")) {
+                || norm.contains("apkbuilder_private_keys/")
+                || norm.contains("apkbuilder-keystores/")) {
             return false;
         }
         int slash = norm.lastIndexOf('/');

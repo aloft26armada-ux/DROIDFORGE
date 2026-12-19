@@ -117,7 +117,7 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
             "repo_name TEXT NOT NULL DEFAULT '', " +
             "repo_url TEXT NOT NULL DEFAULT '', " +
             "branch TEXT NOT NULL DEFAULT 'main', " +
-            "default_commit_message TEXT NOT NULL DEFAULT 'Update project files from Hybrid APK Studio', " +
+            "default_commit_message TEXT NOT NULL DEFAULT 'Update project files from GitForge Studio', " +
             "author_name TEXT NOT NULL DEFAULT '', " +
             "author_email TEXT NOT NULL DEFAULT '', " +
             "last_tested_at INTEGER NOT NULL DEFAULT 0, " +
@@ -166,6 +166,7 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
         cv.put("created_at", project.optLong("created_at", now));
         cv.put("updated_at", project.optLong("updated_at", now));
         db.insertWithOnConflict("PROJECT", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        checkpointQuietly(db);
     }
 
     @Nullable
@@ -191,8 +192,11 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
 
     public boolean deleteProject(@NonNull String projectId, @NonNull String ownerId) {
         SQLiteDatabase db = getWritableDatabase();
-        db.delete("SIGNING_CONFIG", "project_id=? AND owner_id=?", new String[]{projectId, ownerId});
-        return db.delete("PROJECT", "id=? AND owner_id=?", new String[]{projectId, ownerId}) > 0;
+        // Preserve user release signing keystores across project deletions/re-imports;
+        // keystores are only removed when explicitly deleted in Keystores and Signing.
+        boolean deleted = db.delete("PROJECT", "id=? AND owner_id=?", new String[]{projectId, ownerId}) > 0;
+        if (deleted) checkpointQuietly(db);
+        return deleted;
     }
 
     @NonNull
@@ -672,6 +676,17 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
         cv.put("sha256_fingerprint", sc.optString("sha256_fingerprint", ""));
         cv.put("created_at", sc.optLong("created_at", System.currentTimeMillis()));
         db.insertWithOnConflict("SIGNING_CONFIG", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        checkpointQuietly(db);
+    }
+
+    @Nullable
+    public JSONObject getSigningConfigById(@NonNull String id, @NonNull String ownerId) {
+        SQLiteDatabase db = getReadableDatabase();
+        try (Cursor c = db.query("SIGNING_CONFIG", null, "id=? AND owner_id=?",
+                new String[]{id, ownerId}, null, null, null, "1")) {
+            if (c.moveToFirst()) return signingFromCursor(c);
+        }
+        return null;
     }
 
     @Nullable
@@ -696,7 +711,20 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
 
     public boolean deleteSigningConfig(@NonNull String id, @NonNull String ownerId) {
         SQLiteDatabase db = getWritableDatabase();
-        return db.delete("SIGNING_CONFIG", "id=? AND owner_id=?", new String[]{id, ownerId}) > 0;
+        boolean removed = db.delete("SIGNING_CONFIG", "id=? AND owner_id=?", new String[]{id, ownerId}) > 0;
+        if (removed) checkpointQuietly(db);
+        return removed;
+    }
+
+    /**
+     * Flushes SQLite WAL frames directly into the main database file so keystores and
+     * projects survive immediate process termination, Android Recents swipes, or multi-process access.
+     */
+    private static void checkpointQuietly(@NonNull SQLiteDatabase db) {
+        try (Cursor c = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
+            if (c != null) c.moveToFirst();
+        } catch (Throwable ignored) {
+        }
     }
 
     public void upsertGithubConfig(@NonNull JSONObject cfg) {
@@ -713,7 +741,7 @@ public final class ApkBuilderDatabaseHelper extends SQLiteOpenHelper {
         cv.put("repo_name", cfg.optString("repo_name", ""));
         cv.put("repo_url", cfg.optString("repo_url", ""));
         cv.put("branch", cfg.optString("branch", "main"));
-        cv.put("default_commit_message", cfg.optString("default_commit_message", "Update project files from Hybrid APK Studio"));
+        cv.put("default_commit_message", cfg.optString("default_commit_message", "Update project files from GitForge Studio"));
         cv.put("author_name", cfg.optString("author_name", ""));
         cv.put("author_email", cfg.optString("author_email", ""));
         cv.put("last_tested_at", cfg.optLong("last_tested_at", 0L));

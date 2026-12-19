@@ -43,7 +43,7 @@ public final class ApkBuildForegroundService extends Service {
     private static volatile boolean sServiceRunning = false;
     private static volatile boolean sWakeLockHeld = false;
     private static volatile String sCurrentJobId = "";
-    private static volatile String sCurrentTitle = "Hybrid APK Builder";
+    private static volatile String sCurrentTitle = "GitForge Studio";
     private static volatile String sCurrentDetail = "Preparing background build...";
     private static volatile int sCurrentProgress = 0;
 
@@ -370,13 +370,13 @@ public final class ApkBuildForegroundService extends Service {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
             if (nm == null) return;
             NotificationChannel ongoing = new NotificationChannel(
-                CHANNEL_ONGOING_ID, "Hybrid APK Builder (Background Builds)", NotificationManager.IMPORTANCE_LOW);
+                CHANNEL_ONGOING_ID, "GitForge Studio (Background Builds)", NotificationManager.IMPORTANCE_LOW);
             ongoing.setDescription("Keeps Android APK/AAB builds and cache downloads running in the background");
             ongoing.setShowBadge(false);
             nm.createNotificationChannel(ongoing);
 
             NotificationChannel done = new NotificationChannel(
-                CHANNEL_DONE_ID, "Hybrid APK Builder (Completed Builds)", NotificationManager.IMPORTANCE_DEFAULT);
+                CHANNEL_DONE_ID, "GitForge Studio (Completed Builds)", NotificationManager.IMPORTANCE_DEFAULT);
             done.setDescription("Alerts when a background APK or AAB build finishes or fails");
             nm.createNotificationChannel(done);
         }

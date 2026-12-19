@@ -683,10 +683,10 @@ public final class ApkBuilderLocalServer {
                 }
             }
 
-            // Signing Manager (isolated per owner & project)
+            // Signing Manager (disk-backed & isolated per owner & project)
             if ("GET".equals(method) && "/api/signing".equals(path)) {
                 return new JSONObject().put("ok", true)
-                    .put("configs", new JSONArray(mDb.listSigningConfigs(ownerId)));
+                    .put("configs", new JSONArray(mSigning.listSigningConfigs(ownerId)));
             }
             if ("POST".equals(method) && "/api/signing/generate".equals(path)) {
                 JSONObject sc = mSigning.generateKeystore(
@@ -696,7 +696,7 @@ public final class ApkBuilderLocalServer {
                     body.optString("store_password", ""),
                     body.optString("key_password", ""),
                     body.optString("common_name", "Android Developer"),
-                    body.optString("organization", "Hybrid Studio"),
+                    body.optString("organization", "GitForge Studio"),
                     body.optInt("validity_years", 25)
                 );
                 return new JSONObject().put("ok", true).put("config", sc);
@@ -714,9 +714,14 @@ public final class ApkBuilderLocalServer {
                 );
                 return new JSONObject().put("ok", true).put("config", sc);
             }
+            if ("POST".equals(method) && path.startsWith("/api/signing/") && path.endsWith("/assign")) {
+                String ksId = path.substring("/api/signing/".length(), path.length() - "/assign".length());
+                JSONObject sc = mSigning.assignKeystoreToProject(ksId, ownerId, body.optString("project_id", ""));
+                return new JSONObject().put("ok", true).put("config", sc);
+            }
             if ("DELETE".equals(method) && path.startsWith("/api/signing/")) {
                 String ksId = path.substring("/api/signing/".length());
-                return new JSONObject().put("ok", mDb.deleteSigningConfig(ksId, ownerId));
+                return new JSONObject().put("ok", mSigning.deleteKeystore(ksId, ownerId));
             }
 
             // AI Assistant — Multi-Provider Config, Auto-Detect, Model Fetch & Coding/Fix Agent

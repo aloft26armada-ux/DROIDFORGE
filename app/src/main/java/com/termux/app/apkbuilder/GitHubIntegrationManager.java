@@ -76,7 +76,7 @@ public final class GitHubIntegrationManager {
 
     public static final String GITHUB_API_BASE = "https://api.github.com";
     public static final String GITHUB_API_VERSION = "2022-11-28";
-    public static final String DEFAULT_COMMIT_MESSAGE = "Update project files from Hybrid APK Studio";
+    public static final String DEFAULT_COMMIT_MESSAGE = "Update project files from GitForge Studio";
 
     /** Official GitHub limits: 50 MiB advisory warning, 100 MiB single-file limit, 2 GiB push limit. */
     public static final long GITHUB_FILE_WARN_BYTES = 50L * 1024L * 1024L;
@@ -1520,7 +1520,7 @@ public final class GitHubIntegrationManager {
         if (!preferRestOnly && mNativeGitRunner != null && mNativeGitRunner.isAvailable()) {
             String effectiveAuthorName = !authorName.isEmpty()
                 ? authorName
-                : (!cfg.optString("github_username", "").isEmpty() ? cfg.optString("github_username") : "Hybrid APK Studio");
+                : (!cfg.optString("github_username", "").isEmpty() ? cfg.optString("github_username") : "GitForge Studio");
             String effectiveAuthorEmail = !authorEmail.isEmpty()
                 ? authorEmail
                 : ((!cfg.optString("github_username", "").isEmpty() ? cfg.optString("github_username") : "studio") + "@users.noreply.github.com");

@@ -807,7 +807,7 @@ window.__onInlineSandboxState = (st) => {
           <div class="lp-node-card" style="padding:16px">
             <div style="font-size:22px">🛡</div>
             <div style="font-weight:700;margin-top:4px">${esc(st.activity || "App")}</div>
-            <div class="muted" style="font-size:11.5px;margin-top:6px">Runs safely inside an isolated Android sandbox process so Hybrid APK Studio stays responsive.</div>
+            <div class="muted" style="font-size:11.5px;margin-top:6px">Runs safely inside an isolated Android sandbox process so GitForge Studio stays responsive.</div>
             <button type="button" class="lp-node-btn" style="margin-top:12px;width:100%" onclick="toggleInlineSandboxFullscreen()">⛶ Launch Isolated Full Screen</button>
           </div>
         </div>`;
@@ -2551,14 +2551,39 @@ async function removeResource(id) {
 async function loadKeystoresAndSigning() {
   const signs = await api("GET", "/api/signing");
   const sList = signs.configs || [];
-  document.getElementById("signingConfigsList").innerHTML = sList.length ? sList.map(s => `
+  const activeProj = getActiveProject();
+  const projById = {};
+  for (const pr of (State.projects || [])) projById[pr.id] = pr.name || pr.id;
+  document.getElementById("signingConfigsList").innerHTML = sList.length ? sList.map(s => {
+    const pName = projById[s.project_id] || s.project_id || "Unassigned";
+    const isActiveMatch = !!(activeProj && s.project_id === activeProj.id);
+    const fileLabel = s.file_name ? ` · ${esc(s.file_name)}` : "";
+    const statusPill = s.file_exists === false
+      ? `<span class="pill pill-red mono">Missing file</span>`
+      : (isActiveMatch ? `<span class="pill pill-green mono">Active Project</span>` : `<span class="pill pill-muted mono">${esc(pName)}</span>`);
+    const assignBtn = (!isActiveMatch && activeProj && s.file_exists !== false)
+      ? `<button type="button" class="btn btn-secondary btn-xs" onclick="assignSigningToActiveProject('${esc(s.id)}')">Use Here</button>`
+      : "";
+    return `
     <div class="list-row">
       <div>
-        <strong>Alias: ${esc(s.key_alias)}</strong> (${esc(s.project_id)})
+        <div><strong>Alias: ${esc(s.key_alias)}</strong><span class="muted mono">${fileLabel}</span> ${statusPill}</div>
         <div class="muted mono">SHA-256: ${esc((s.sha256_fingerprint || "").slice(0, 32))}…</div>
       </div>
-      <button type="button" class="btn btn-danger btn-xs" onclick="deleteSigning('${esc(s.id)}')">Delete</button>
-    </div>`).join("") : `<div class="muted">No release signing keystores configured yet.</div>`;
+      <div class="toolbar-row" style="gap:6px">
+        ${assignBtn}
+        <button type="button" class="btn btn-danger btn-xs" onclick="deleteSigning('${esc(s.id)}')">Delete</button>
+      </div>
+    </div>`;
+  }).join("") : `<div class="muted">No release signing keystores configured yet.</div>`;
+}
+
+async function assignSigningToActiveProject(id) {
+  const p = getActiveProject();
+  if (!p) return toast("Select a project first");
+  const r = await api("POST", `/api/signing/${encodeURIComponent(id)}/assign`, { project_id: p.id });
+  toast(r.ok ? `Assigned keystore to ${p.name}` : (r.error || "Failed to assign keystore"));
+  loadKeystoresAndSigning();
 }
 
 function installNativeApk(artifactId, artifactType = "apk") {
@@ -3781,10 +3806,10 @@ function populateGithubForm(cfg) {
     const hasOpt = Array.from(brPreset.options).some(o => o.value === br);
     brPreset.value = hasOpt ? br : "__custom__";
   }
-  document.getElementById("ghDefaultMsg").value = cfg.default_commit_message || "Update project files from Hybrid APK Studio";
+  document.getElementById("ghDefaultMsg").value = cfg.default_commit_message || "Update project files from GitForge Studio";
   const commitMsgEl = document.getElementById("ghCommitMessage");
   if (commitMsgEl && !commitMsgEl.value.trim()) {
-    commitMsgEl.value = cfg.default_commit_message || "Update project files from Hybrid APK Studio";
+    commitMsgEl.value = cfg.default_commit_message || "Update project files from GitForge Studio";
   }
   document.getElementById("ghAuthorName").value = cfg.author_name || "";
   document.getElementById("ghAuthorEmail").value = cfg.author_email || "";
@@ -4516,7 +4541,7 @@ function statusPillClass(st) {
 document.addEventListener("DOMContentLoaded", async () => {
   // Prevent recursive Studio-inside-iframe boot (which would exhaust WebView's 6-socket pool)
   if (window.self !== window.top) {
-    document.body.innerHTML = `<div style="padding:24px;font-family:sans-serif;color:#e2e8f0;background:#0f172a;min-height:100vh;display:flex;align-items:center;justify-content:center;text-align:center">Hybrid APK Studio preview guard: nested studio iframe blocked.</div>`;
+    document.body.innerHTML = `<div style="padding:24px;font-family:sans-serif;color:#e2e8f0;background:#0f172a;min-height:100vh;display:flex;align-items:center;justify-content:center;text-align:center">GitForge Studio preview guard: nested studio iframe blocked.</div>`;
     return;
   }
   applyCustomThemeColors(loadStoredThemeColors(), false);
@@ -4935,32 +4960,44 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btnGenerateKeystore").onclick = async () => {
     const p = getActiveProject();
     if (!p) return toast("Select a project first");
+    const storePass = document.getElementById("ksStorePass").value;
+    const keyPass = document.getElementById("ksKeyPass").value || storePass;
     const r = await api("POST", "/api/signing/generate", {
       project_id: p.id,
       key_alias: document.getElementById("ksAlias").value,
       validity_years: Number(document.getElementById("ksYears").value || 25),
-      store_password: document.getElementById("ksStorePass").value,
-      key_password: document.getElementById("ksKeyPass").value,
+      store_password: storePass,
+      key_password: keyPass,
       common_name: document.getElementById("ksCn").value,
       organization: document.getElementById("ksOrg").value
     });
-    toast(r.ok ? "Generated isolated release keystore!" : (r.error || "Keystore generation failed"));
+    toast(r.ok ? "Generated & saved persistent release keystore!" : (r.error || "Keystore generation failed"));
+    if (r.ok) {
+      document.getElementById("ksStorePass").value = "";
+      document.getElementById("ksKeyPass").value = "";
+    }
     loadKeystoresAndSigning();
   };
   document.getElementById("btnUploadKeystore").onclick = () => {
     const p = getActiveProject();
     const f = document.getElementById("ksUploadFile").files[0];
     if (!p || !f) return toast("Select a project and keystore file");
+    const storePass = document.getElementById("ksUploadStorePass").value;
+    const keyPass = document.getElementById("ksUploadKeyPass").value || storePass;
     const reader = new FileReader();
     reader.onload = async () => {
       const b64 = String(reader.result).split(",")[1] || "";
       const r = await api("POST", "/api/signing/upload", {
         project_id: p.id, file_name: f.name, keystore_base64: b64,
         key_alias: document.getElementById("ksUploadAlias").value,
-        store_password: document.getElementById("ksUploadStorePass").value,
-        key_password: document.getElementById("ksUploadKeyPass").value
+        store_password: storePass,
+        key_password: keyPass
       });
-      toast(r.ok ? "Keystore uploaded & certificate verified!" : (r.error || "Upload failed"));
+      toast(r.ok ? "Keystore uploaded, verified & saved persistently!" : (r.error || "Upload failed"));
+      if (r.ok) {
+        document.getElementById("ksUploadStorePass").value = "";
+        document.getElementById("ksUploadKeyPass").value = "";
+      }
       loadKeystoresAndSigning();
     };
     reader.readAsDataURL(f);

@@ -1939,4 +1939,85 @@ public class HybridApkBuilderAcceptanceTest {
         ApkSandboxRuntime.stopGuestLocalServerIfLoaded(ApkSandboxRuntime.class.getClassLoader());
         ApkSandboxRuntime.stopGuestLocalServerIfLoaded(null);
     }
+
+    @Test
+    public void test35_fix62PersistentDiskBackedKeystoreRecoveryWalAndCleanDelete() throws Exception {
+        String owner = ApkBuilderDatabaseHelper.DEFAULT_OWNER_ID;
+        JSONObject projA = mProjects.createProject(owner, "SignAppA", "com.demo.signa", "kotlin", "xml", "kotlin_xml", null);
+        JSONObject projB = mProjects.createProject(owner, "SignAppB", "com.demo.signb", "kotlin", "xml", "kotlin_xml", null);
+        String projAId = projA.getString("id");
+        String projBId = projB.getString("id");
+
+        File primaryKeys = new File(mTempRoot, "persistent_keys");
+        File legacyKeys = new File(mTempRoot, "legacy_keys");
+        ApkSigningAndAnalyzerManager mgr1 = new ApkSigningAndAnalyzerManager(mCtx, mDb, primaryKeys, legacyKeys, mArtifactsRoot);
+
+        // 1. Generate a real PKCS12 keystore (with blank keyPassword defaulting to storePassword)
+        JSONObject gen = mgr1.generateKeystore(owner, projAId, "release_key", "secret123", "", "Dev User", "StudioOrg", 25);
+        String genId = gen.getString("id");
+        File genKsFile = new File(gen.getString("secure_keystore_reference"));
+        File genCredFile = new File(genKsFile.getParentFile(), genId + ".cred");
+        File genMetaFile = new File(genKsFile.getParentFile(), genId + ".meta.json");
+        assertTrue(genKsFile.isFile());
+        assertTrue(genCredFile.isFile());
+        assertTrue(genMetaFile.isFile());
+        assertFalse(gen.getString("sha256_fingerprint").isEmpty());
+
+        // 2. Upload those PKCS12 bytes under a .keystore filename to verify JKS/PKCS12 auto-detection!
+        byte[] ksBytes = Files.readAllBytes(genKsFile.toPath());
+        JSONObject uploaded = mgr1.uploadKeystore(owner, projAId, "my_release.keystore", ksBytes, "release_key", "secret123", "");
+        String upId = uploaded.getString("id");
+        assertEquals(gen.getString("sha256_fingerprint"), uploaded.getString("sha256_fingerprint"));
+        assertTrue(new File(new File(uploaded.getString("secure_keystore_reference")).getParentFile(), upId + ".meta.json").isFile());
+
+        // 3. Place a legacy keystore (only .p12 + .cred, NO .meta.json) inside legacyKeys to verify auto-migration!
+        File legacyProjDir = new File(legacyKeys, owner + "/" + projBId);
+        legacyProjDir.mkdirs();
+        String legacyId = "ks_legacy0001";
+        File legacyKs = new File(legacyProjDir, legacyId + ".p12");
+        Files.write(legacyKs.toPath(), ksBytes);
+        ProjectManagerAndScaffolder.writeText(new File(legacyProjDir, legacyId + ".cred"),
+            "{\"store_pass\":\"secret123\",\"key_pass\":\"secret123\"}");
+
+        // 4. Deleting projA must NOT delete its keystores from SIGNING_CONFIG
+        assertTrue(mDb.deleteProject(projAId, owner));
+        assertNotNull(mDb.getSigningConfigById(genId, owner));
+        assertNotNull(mDb.getSigningConfigById(upId, owner));
+
+        // 5. Simulate full app restart with a brand-new empty SQLite database: all 3 keystores must recover from disk!
+        ApkBuilderDatabaseHelper restartedDb = new ApkBuilderDatabaseHelper(mCtx, new File(mTempRoot, "restarted_ks.db").getAbsolutePath());
+        try {
+            ApkSigningAndAnalyzerManager mgrRestarted = new ApkSigningAndAnalyzerManager(mCtx, restartedDb, primaryKeys, legacyKeys, mArtifactsRoot);
+            List<JSONObject> recoveredList = mgrRestarted.listSigningConfigs(owner);
+            assertEquals("Expected generated + uploaded + legacy keystores recovered on restart", 3, recoveredList.size());
+            assertTrue("Legacy keystore should have generated .meta.json sidecar",
+                new File(legacyProjDir, legacyId + ".meta.json").isFile());
+
+            // 6. Reassign generated keystore to projB and verify assignment persists across a second restart!
+            JSONObject reassigned = mgrRestarted.assignKeystoreToProject(genId, owner, projBId);
+            assertEquals(projBId, reassigned.getString("project_id"));
+
+            // 7. Delete uploaded keystore and verify both DB row and disk files are removed permanently
+            assertTrue(mgrRestarted.deleteKeystore(upId, owner));
+            assertFalse(new File(uploaded.getString("secure_keystore_reference")).exists());
+            assertFalse(new File(new File(uploaded.getString("secure_keystore_reference")).getParentFile(), upId + ".meta.json").exists());
+
+            ApkBuilderDatabaseHelper restartedDb2 = new ApkBuilderDatabaseHelper(mCtx, new File(mTempRoot, "restarted_ks2.db").getAbsolutePath());
+            try {
+                ApkSigningAndAnalyzerManager mgrRestarted2 = new ApkSigningAndAnalyzerManager(mCtx, restartedDb2, primaryKeys, legacyKeys, mArtifactsRoot);
+                List<JSONObject> afterDeleteList = mgrRestarted2.listSigningConfigs(owner);
+                assertEquals("Deleted keystore must NOT reappear after restart", 2, afterDeleteList.size());
+                JSONObject persistedGen = restartedDb2.getSigningConfigById(genId, owner);
+                assertNotNull(persistedGen);
+                assertEquals("Project reassignment must survive DB restart", projBId, persistedGen.getString("project_id"));
+            } finally {
+                restartedDb2.close();
+            }
+        } finally {
+            restartedDb.close();
+        }
+
+        // 8. Secret filter must block apkbuilder-keystores/ paths from ever being pushed to GitHub
+        assertTrue(ProjectManagerAndScaffolder.isBlockedSecret("apkbuilder-keystores/local_developer/proj/testkey_untrusted.jks"));
+    }
 }

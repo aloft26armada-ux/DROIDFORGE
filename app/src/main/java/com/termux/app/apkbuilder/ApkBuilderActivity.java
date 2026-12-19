@@ -225,7 +225,7 @@ public final class ApkBuilderActivity extends AppCompatActivity implements ApkSa
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
                         Toast.makeText(ApkBuilderActivity.this,
-                            "Failed to start Hybrid APK Builder server: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                            "Failed to start GitForge Studio server: " + e.getMessage(), Toast.LENGTH_LONG).show();
                         if (mSandboxDepth == 0) finish();
                     }
                 });
@@ -1226,7 +1226,7 @@ public final class ApkBuilderActivity extends AppCompatActivity implements ApkSa
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm == null) return false;
-                cm.setPrimaryClip(ClipData.newPlainText("Hybrid APK Builder", text));
+                cm.setPrimaryClip(ClipData.newPlainText("GitForge Studio", text));
                 return true;
             } catch (Exception e) {
                 return false;

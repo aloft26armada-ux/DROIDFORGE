@@ -13,8 +13,8 @@
 
 <resources>
 
-    <string name="application_name">&TERMUX_APP_NAME;</string>
-    <string name="shared_user_label">&TERMUX_APP_NAME; user</string>
+    <string name="application_name">GitForge Studio</string>
+    <string name="shared_user_label">GitForge Studio user</string>
 
 
 
@@ -136,7 +136,7 @@
 
 
     <!-- Termux Settings -->
-    <string name="title_activity_termux_settings">&TERMUX_APP_NAME; Settings</string>
+    <string name="title_activity_termux_settings">GitForge Studio Settings</string>
 
     <!-- Termux App Preferences -->
     <string name="termux_preferences_title">&TERMUX_APP_NAME;</string>
@@ -237,6 +237,6 @@
 
 
     <!-- Hybrid Android APK Builder -->
-    <string name="title_activity_hybrid_apk_builder">Hybrid APK Builder</string>
-    <string name="action_open_apk_builder">APK Builder</string>
+    <string name="title_activity_hybrid_apk_builder">GitForge Studio</string>
+    <string name="action_open_apk_builder">GitForge Studio</string>
 </resources>

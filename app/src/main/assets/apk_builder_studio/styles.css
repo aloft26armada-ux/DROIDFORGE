@@ -79,11 +79,14 @@ html, body {
 }
 .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
 .brand-badge {
-  width: 36px; height: 36px; border-radius: 9px;
-  background: linear-gradient(135deg, #00b8d9, #0284c7);
+  width: 38px; height: 38px; border-radius: 50%;
+  background: #000;
   border: 1px solid var(--neon);
   box-shadow: 0 0 10px var(--neon-glow);
-  color: #fff; font-weight: 800; display: grid; place-items: center; font-size: 12.5px; letter-spacing: 0.5px;
+  overflow: hidden; display: grid; place-items: center; flex-shrink: 0;
+}
+.brand-badge-img {
+  width: 100%; height: 100%; object-fit: cover; display: block;
 }
 .brand-title { font-weight: 700; font-size: 15px; }
 .brand-sub { font-size: 11px; color: var(--muted); }
@@ -1339,14 +1342,15 @@ html[data-theme="light"] .www-head strong { color: #be123c; }
   bottom: 76px;
   width: 54px;
   height: 54px;
+  padding: 0;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  background: radial-gradient(circle at 30% 25%, rgba(0, 240, 255, 0.28), var(--bg-elevated) 72%);
+  background: #ffffff;
   color: var(--accent);
   border: 1.5px solid var(--neon);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), 0 0 14px var(--neon-glow-soft), inset 0 0 8px var(--neon-glow-inset);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), 0 0 14px var(--neon-glow-soft);
   cursor: grab;
   z-index: 62;
   touch-action: none;
@@ -1392,10 +1396,26 @@ html[data-theme="light"] .www-head strong { color: #be123c; }
   transform: scale(0.75);
 }
 .ai-fab-icon {
-  width: 25px;
-  height: 25px;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
   pointer-events: none;
-  filter: drop-shadow(0 0 6px var(--neon-glow-soft));
+}
+.ai-float-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ai-float-title-icon {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--neon);
+  object-fit: cover;
+  display: inline-block;
+  flex-shrink: 0;
 }
 .ai-fab-status-dot {
   position: absolute;

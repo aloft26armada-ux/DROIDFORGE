@@ -507,7 +507,7 @@ public final class NativeLivePreviewActivity extends AppCompatActivity implement
             }
 
             if (projDir == null && (apkFile == null || !apkFile.isFile())) {
-                runOnUiThread(() -> showMessageSurface("No Android project or APK found. Create or build a project in Hybrid APK Studio first."));
+                runOnUiThread(() -> showMessageSurface("No Android project or APK found. Create or build a project in GitForge Studio first."));
                 return;
             }
 

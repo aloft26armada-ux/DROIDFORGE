@@ -25,7 +25,10 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -38,22 +41,36 @@ import java.util.zip.ZipFile;
  */
 public final class ApkSigningAndAnalyzerManager {
 
+    private static final String[] KEYSTORE_EXTENSIONS = new String[]{
+        ".p12", ".jks", ".keystore", ".pfx", ".bks"
+    };
+
     private final Context mContext;
     private final ApkBuilderDatabaseHelper mDb;
     private final File mPrivateKeysRoot;
+    @Nullable
+    private final File mLegacyKeysRoot;
     private final File mArtifactsRoot;
 
     public ApkSigningAndAnalyzerManager(@NonNull Context context) {
         this(context, ApkBuilderDatabaseHelper.getInstance(context),
+            resolvePersistentKeysRoot(context),
             new File(context.getFilesDir(), "apkbuilder_private_keys"),
             new File(context.getFilesDir(), "apkbuilder_artifacts"));
     }
 
     public ApkSigningAndAnalyzerManager(@NonNull Context context, @NonNull ApkBuilderDatabaseHelper db,
                                         @NonNull File privateKeysRoot, @NonNull File artifactsRoot) {
+        this(context, db, privateKeysRoot, null, artifactsRoot);
+    }
+
+    public ApkSigningAndAnalyzerManager(@NonNull Context context, @NonNull ApkBuilderDatabaseHelper db,
+                                        @NonNull File privateKeysRoot, @Nullable File legacyKeysRoot,
+                                        @NonNull File artifactsRoot) {
         this.mContext = context.getApplicationContext();
         this.mDb = db;
         this.mPrivateKeysRoot = privateKeysRoot;
+        this.mLegacyKeysRoot = isDistinctDir(privateKeysRoot, legacyKeysRoot) ? legacyKeysRoot : null;
         this.mArtifactsRoot = artifactsRoot;
         if (!mPrivateKeysRoot.exists()) {
             //noinspection ResultOfMethodCallIgnored
@@ -63,6 +80,39 @@ public final class ApkSigningAndAnalyzerManager {
             //noinspection ResultOfMethodCallIgnored
             mArtifactsRoot.mkdirs();
         }
+        try {
+            syncDiskKeystoresToDatabase();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @NonNull
+    private static File resolvePersistentKeysRoot(@NonNull Context context) {
+        try {
+            File termuxHome = new File(TermuxConstants.TERMUX_HOME_DIR_PATH);
+            if (termuxHome.isDirectory() && termuxHome.canWrite()) {
+                File homeKeys = new File(termuxHome, "apkbuilder-keystores");
+                if (homeKeys.isDirectory() || homeKeys.mkdirs()) {
+                    return homeKeys;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return new File(context.getFilesDir(), "apkbuilder_private_keys");
+    }
+
+    private static boolean isDistinctDir(@NonNull File primary, @Nullable File secondary) {
+        if (secondary == null) return false;
+        try {
+            return !primary.getCanonicalPath().equals(secondary.getCanonicalPath());
+        } catch (Exception e) {
+            return !primary.getAbsolutePath().equals(secondary.getAbsolutePath());
+        }
+    }
+
+    @NonNull
+    public File getPrivateKeysRoot() {
+        return mPrivateKeysRoot;
     }
 
     @NonNull
@@ -230,12 +280,15 @@ public final class ApkSigningAndAnalyzerManager {
                                        @NonNull String keyAlias, @NonNull String storePassword,
                                        @NonNull String keyPassword, @NonNull String commonName,
                                        @NonNull String organization, int validityYears) throws Exception {
-        if (storePassword.length() < 6 || keyPassword.length() < 6) {
+        String effectiveKeyPass = keyPassword.isEmpty() ? storePassword : keyPassword;
+        String cleanAlias = keyAlias.trim().isEmpty() ? "release" : keyAlias.trim();
+        String cleanProjectId = projectId.trim().isEmpty() ? "default" : projectId.trim();
+        if (storePassword.length() < 6 || effectiveKeyPass.length() < 6) {
             throw new IllegalArgumentException("Keystore and key passwords must be at least 6 characters");
         }
-        File projectKeyDir = new File(mPrivateKeysRoot, sanitize(ownerId) + "/" + sanitize(projectId));
+        File projectKeyDir = new File(mPrivateKeysRoot, sanitize(ownerId) + "/" + sanitize(cleanProjectId));
         if (!projectKeyDir.exists() && !projectKeyDir.mkdirs()) {
-            throw new IOException("Cannot create isolated keystore directory");
+            throw new IOException("Cannot create isolated keystore directory: " + projectKeyDir.getAbsolutePath());
         }
         String id = "ks_" + UUID.randomUUID().toString().substring(0, 10);
         File ksFile = new File(projectKeyDir, id + ".p12");
@@ -245,42 +298,46 @@ public final class ApkSigningAndAnalyzerManager {
         String keytool = findToolBinary("keytool");
         ProcessBuilder pb = new ProcessBuilder(
             keytool, "-genkeypair", "-storetype", "PKCS12",
-            "-keystore", ksFile.getAbsolutePath(), "-alias", keyAlias,
+            "-keystore", ksFile.getAbsolutePath(), "-alias", cleanAlias,
             "-keyalg", "RSA", "-keysize", "2048", "-validity", String.valueOf(days),
             "-dname", dname, "-storepass:env", "APKBUILDER_KS_PASS", "-keypass:env", "APKBUILDER_KEY_PASS"
         );
         pb.redirectErrorStream(true);
         Map<String, String> env = pb.environment();
         env.put("APKBUILDER_KS_PASS", storePassword);
-        env.put("APKBUILDER_KEY_PASS", keyPassword);
+        env.put("APKBUILDER_KEY_PASS", effectiveKeyPass);
         Process p = pb.start();
         String output = readProcessOutput(p);
         int exit = p.waitFor();
         if (exit != 0 || !ksFile.isFile()) {
-            throw new IOException("keytool failed (exit " + exit + "): " + redactSecrets(output, storePassword, keyPassword));
+            throw new IOException("keytool failed (exit " + exit + "): " + redactSecrets(output, storePassword, effectiveKeyPass));
         }
 
         File credFile = new File(projectKeyDir, id + ".cred");
         JSONObject creds = new JSONObject();
         creds.put("store_pass", storePassword);
-        creds.put("key_pass", keyPassword);
-        GlobalResourceCacheManager.writeAtomicText(credFile, creds.toString());
+        creds.put("key_pass", effectiveKeyPass);
+        writeAtomicTextWithSync(credFile, creds.toString());
         //noinspection ResultOfMethodCallIgnored
         credFile.setReadable(false, false);
         //noinspection ResultOfMethodCallIgnored
         credFile.setReadable(true, true);
 
-        JSONObject certInfo = inspectKeystoreCertificate(ksFile, keyAlias, storePassword);
+        JSONObject certInfo = inspectKeystoreCertificate(ksFile, cleanAlias, storePassword);
         JSONObject sc = new JSONObject();
         sc.put("id", id);
         sc.put("owner_id", ownerId);
-        sc.put("project_id", projectId);
+        sc.put("project_id", cleanProjectId);
         sc.put("secure_keystore_reference", ksFile.getAbsolutePath());
-        sc.put("key_alias", keyAlias);
+        sc.put("file_name", ksFile.getName());
+        sc.put("key_alias", certInfo.optString("alias", cleanAlias));
         sc.put("subject_dn", certInfo.optString("subject_dn", dname));
         sc.put("sha256_fingerprint", certInfo.optString("sha256_fingerprint", ""));
         sc.put("created_at", System.currentTimeMillis());
+
+        writeKeystoreMetadataSidecar(projectKeyDir, id, sc);
         mDb.upsertSigningConfig(sc);
+        sc.put("file_exists", true);
         return sc;
     }
 
@@ -289,16 +346,25 @@ public final class ApkSigningAndAnalyzerManager {
                                      @NonNull String fileName, @NonNull byte[] keystoreBytes,
                                      @NonNull String keyAlias, @NonNull String storePassword,
                                      @NonNull String keyPassword) throws Exception {
-        File projectKeyDir = new File(mPrivateKeysRoot, sanitize(ownerId) + "/" + sanitize(projectId));
+        if (keystoreBytes.length == 0) {
+            throw new IllegalArgumentException("Keystore file is empty");
+        }
+        String effectiveKeyPass = keyPassword.isEmpty() ? storePassword : keyPassword;
+        String cleanProjectId = projectId.trim().isEmpty() ? "default" : projectId.trim();
+        File projectKeyDir = new File(mPrivateKeysRoot, sanitize(ownerId) + "/" + sanitize(cleanProjectId));
         if (!projectKeyDir.exists() && !projectKeyDir.mkdirs()) {
-            throw new IOException("Cannot create isolated keystore directory");
+            throw new IOException("Cannot create isolated keystore directory: " + projectKeyDir.getAbsolutePath());
         }
         String id = "ks_" + UUID.randomUUID().toString().substring(0, 10);
-        String ext = fileName.toLowerCase(Locale.US).endsWith(".jks") ? ".jks" : ".p12";
+        String ext = resolveKeystoreExtension(fileName);
         File ksFile = new File(projectKeyDir, id + ext);
         try (FileOutputStream fos = new FileOutputStream(ksFile)) {
             fos.write(keystoreBytes);
             fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {
+            }
         }
 
         JSONObject certInfo = inspectKeystoreCertificate(ksFile, keyAlias, storePassword);
@@ -311,8 +377,8 @@ public final class ApkSigningAndAnalyzerManager {
         File credFile = new File(projectKeyDir, id + ".cred");
         JSONObject creds = new JSONObject();
         creds.put("store_pass", storePassword);
-        creds.put("key_pass", keyPassword);
-        GlobalResourceCacheManager.writeAtomicText(credFile, creds.toString());
+        creds.put("key_pass", effectiveKeyPass);
+        writeAtomicTextWithSync(credFile, creds.toString());
         //noinspection ResultOfMethodCallIgnored
         credFile.setReadable(false, false);
         //noinspection ResultOfMethodCallIgnored
@@ -321,30 +387,367 @@ public final class ApkSigningAndAnalyzerManager {
         JSONObject sc = new JSONObject();
         sc.put("id", id);
         sc.put("owner_id", ownerId);
-        sc.put("project_id", projectId);
+        sc.put("project_id", cleanProjectId);
         sc.put("secure_keystore_reference", ksFile.getAbsolutePath());
+        sc.put("file_name", fileName.trim().isEmpty() ? ksFile.getName() : fileName.trim());
         sc.put("key_alias", certInfo.optString("alias", keyAlias));
         sc.put("subject_dn", certInfo.optString("subject_dn", ""));
         sc.put("sha256_fingerprint", certInfo.optString("sha256_fingerprint", ""));
         sc.put("created_at", System.currentTimeMillis());
+
+        writeKeystoreMetadataSidecar(projectKeyDir, id, sc);
         mDb.upsertSigningConfig(sc);
+        sc.put("file_exists", true);
         return sc;
+    }
+
+    /**
+     * Synchronizes disk-backed keystore metadata (.meta.json sidecars and legacy .p12/.jks/.keystore + .cred
+     * pairs) from both persistent $HOME/apkbuilder-keystores and legacy files/apkbuilder_private_keys into SQLite
+     * so generated and uploaded keystores never disappear across app restarts or DB rebuilds.
+     */
+    public synchronized int syncDiskKeystoresToDatabase() {
+        int recovered = 0;
+        List<File> roots = new ArrayList<>();
+        if (mPrivateKeysRoot.isDirectory()) roots.add(mPrivateKeysRoot);
+        if (mLegacyKeysRoot != null && mLegacyKeysRoot.isDirectory()) roots.add(mLegacyKeysRoot);
+
+        for (File rootDir : roots) {
+            File[] ownerDirs = rootDir.listFiles();
+            if (ownerDirs == null) continue;
+            for (File ownerDir : ownerDirs) {
+                if (!ownerDir.isDirectory()) continue;
+                String inferredOwner = ownerDir.getName();
+                File[] projectDirs = ownerDir.listFiles();
+                if (projectDirs == null) continue;
+                for (File projectDir : projectDirs) {
+                    if (!projectDir.isDirectory()) continue;
+                    String inferredProject = projectDir.getName();
+                    recovered += syncKeystoreDirectory(projectDir, inferredOwner, inferredProject);
+                }
+            }
+        }
+        return recovered;
+    }
+
+    private int syncKeystoreDirectory(@NonNull File projectDir, @NonNull String inferredOwner, @NonNull String inferredProject) {
+        int synced = 0;
+        File[] files = projectDir.listFiles();
+        if (files == null) return 0;
+
+        Set<String> handledIds = new LinkedHashSet<>();
+
+        // Pass 1: Load authoritative .meta.json sidecar files
+        for (File f : files) {
+            if (!f.isFile() || !f.getName().endsWith(".meta.json")) continue;
+            try {
+                String raw = BuildRequirementDetector.readFileQuietly(f);
+                if (raw.trim().isEmpty()) continue;
+                JSONObject sc = new JSONObject(raw);
+                String id = sc.optString("id", "").trim();
+                if (id.isEmpty()) {
+                    id = f.getName().substring(0, f.getName().length() - ".meta.json".length());
+                    sc.put("id", id);
+                }
+                String ownerId = sc.optString("owner_id", "").trim();
+                if (ownerId.isEmpty()) {
+                    ownerId = inferredOwner.isEmpty() ? ApkBuilderDatabaseHelper.DEFAULT_OWNER_ID : inferredOwner;
+                    sc.put("owner_id", ownerId);
+                }
+                if (sc.optString("project_id", "").trim().isEmpty()) {
+                    sc.put("project_id", inferredProject);
+                }
+                File ksFile = new File(sc.optString("secure_keystore_reference", ""));
+                if (!ksFile.isFile()) {
+                    File sibling = findKeystoreFileById(projectDir, id);
+                    if (sibling != null) {
+                        ksFile = sibling;
+                        sc.put("secure_keystore_reference", ksFile.getAbsolutePath());
+                    }
+                }
+                File credFile = new File(projectDir, id + ".cred");
+                if (!ksFile.isFile() || !credFile.isFile()) continue;
+
+                handledIds.add(id);
+                JSONObject existing = mDb.getSigningConfigById(id, ownerId);
+                if (existing == null || !ksFile.getAbsolutePath().equals(existing.optString("secure_keystore_reference"))) {
+                    mDb.upsertSigningConfig(sc);
+                    synced++;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // Pass 2: Auto-recover legacy keystores (ks_*.p12 / .jks / .keystore + .cred with no .meta.json yet)
+        for (File f : files) {
+            if (!f.isFile()) continue;
+            String id = extractKeystoreIdIfBinary(f.getName());
+            if (id == null || handledIds.contains(id)) continue;
+            File credFile = new File(projectDir, id + ".cred");
+            if (!credFile.isFile()) continue;
+            try {
+                String ownerId = inferredOwner.isEmpty() ? ApkBuilderDatabaseHelper.DEFAULT_OWNER_ID : inferredOwner;
+                JSONObject existing = mDb.getSigningConfigById(id, ownerId);
+                JSONObject sc;
+                if (existing != null) {
+                    sc = new JSONObject(existing.toString());
+                    sc.put("secure_keystore_reference", f.getAbsolutePath());
+                    sc.put("file_name", f.getName());
+                } else {
+                    JSONObject creds = new JSONObject(BuildRequirementDetector.readFileQuietly(credFile));
+                    String storePass = creds.optString("store_pass", "");
+                    JSONObject certInfo = inspectKeystoreCertificate(f, null, storePass);
+                    sc = new JSONObject();
+                    sc.put("id", id);
+                    sc.put("owner_id", ownerId);
+                    sc.put("project_id", inferredProject);
+                    sc.put("secure_keystore_reference", f.getAbsolutePath());
+                    sc.put("file_name", f.getName());
+                    sc.put("key_alias", certInfo.optString("alias", "release"));
+                    sc.put("subject_dn", certInfo.optString("subject_dn", ""));
+                    sc.put("sha256_fingerprint", certInfo.optString("sha256_fingerprint", ""));
+                    sc.put("created_at", f.lastModified() > 0L ? f.lastModified() : System.currentTimeMillis());
+                    mDb.upsertSigningConfig(sc);
+                    synced++;
+                }
+                writeKeystoreMetadataSidecar(projectDir, id, sc);
+                handledIds.add(id);
+            } catch (Exception ignored) {
+            }
+        }
+        return synced;
+    }
+
+    @NonNull
+    public List<JSONObject> listSigningConfigs(@NonNull String ownerId) {
+        syncDiskKeystoresToDatabase();
+        List<JSONObject> rows = mDb.listSigningConfigs(ownerId);
+        List<JSONObject> enriched = new ArrayList<>();
+        for (JSONObject sc : rows) {
+            try {
+                String ksId = sc.optString("id", "");
+                File ksFile = new File(sc.optString("secure_keystore_reference", ""));
+                File credFile = ksFile.getParentFile() != null ? new File(ksFile.getParentFile(), ksId + ".cred") : null;
+                boolean exists = ksFile.isFile() && credFile != null && credFile.isFile();
+                if (!sc.has("file_name") || sc.optString("file_name", "").isEmpty()) {
+                    String metaName = readMetaFileNameQuietly(ksFile.getParentFile(), ksId);
+                    sc.put("file_name", !metaName.isEmpty() ? metaName : ksFile.getName());
+                }
+                sc.put("file_exists", exists);
+                enriched.add(sc);
+            } catch (Exception ignored) {
+            }
+        }
+        return enriched;
+    }
+
+    @NonNull
+    public JSONObject assignKeystoreToProject(@NonNull String ksId, @NonNull String ownerId,
+                                              @NonNull String targetProjectId) throws Exception {
+        String cleanProjectId = targetProjectId.trim();
+        if (cleanProjectId.isEmpty()) {
+            throw new IllegalArgumentException("Target project_id is required");
+        }
+        syncDiskKeystoresToDatabase();
+        JSONObject sc = mDb.getSigningConfigById(ksId, ownerId);
+        if (sc == null) {
+            throw new IOException("Keystore configuration not found: " + ksId);
+        }
+        sc.put("project_id", cleanProjectId);
+        sc.put("created_at", System.currentTimeMillis());
+        File ksFile = new File(sc.optString("secure_keystore_reference", ""));
+        if (ksFile.getParentFile() != null && ksFile.getParentFile().isDirectory()) {
+            String metaName = readMetaFileNameQuietly(ksFile.getParentFile(), ksId);
+            if (!metaName.isEmpty()) sc.put("file_name", metaName);
+            writeKeystoreMetadataSidecar(ksFile.getParentFile(), ksId, sc);
+        }
+        mDb.upsertSigningConfig(sc);
+        sc.put("file_exists", ksFile.isFile());
+        return sc;
+    }
+
+    public boolean deleteKeystore(@NonNull String ksId, @NonNull String ownerId) {
+        if (ksId.trim().isEmpty() || ksId.contains("..") || ksId.contains("/") || ksId.contains("\\")) {
+            return false;
+        }
+        boolean deletedDisk = false;
+        JSONObject sc = mDb.getSigningConfigById(ksId, ownerId);
+        if (sc != null) {
+            File ksFile = new File(sc.optString("secure_keystore_reference", ""));
+            if (ksFile.getParentFile() != null) {
+                deletedDisk |= deleteKeystoreFilesInDir(ksFile.getParentFile(), ksId);
+            }
+        }
+        // Also scan owner directories in primary & legacy roots to prevent any orphan file from resurrecting on restart
+        List<File> roots = new ArrayList<>();
+        if (mPrivateKeysRoot.isDirectory()) roots.add(mPrivateKeysRoot);
+        if (mLegacyKeysRoot != null && mLegacyKeysRoot.isDirectory()) roots.add(mLegacyKeysRoot);
+        String safeOwner = sanitize(ownerId);
+        for (File r : roots) {
+            File ownerDir = new File(r, safeOwner);
+            File[] projDirs = ownerDir.isDirectory() ? ownerDir.listFiles() : null;
+            if (projDirs == null) continue;
+            for (File pd : projDirs) {
+                if (pd.isDirectory()) {
+                    deletedDisk |= deleteKeystoreFilesInDir(pd, ksId);
+                }
+            }
+        }
+        boolean deletedDb = mDb.deleteSigningConfig(ksId, ownerId);
+        return deletedDb || deletedDisk;
+    }
+
+    private boolean deleteKeystoreFilesInDir(@NonNull File dir, @NonNull String ksId) {
+        if (!isInsideKeystoreRoots(dir)) return false;
+        boolean any = false;
+        List<String> suffixes = new ArrayList<>(Arrays.asList(KEYSTORE_EXTENSIONS));
+        suffixes.add(".cred");
+        suffixes.add(".meta.json");
+        for (String suf : suffixes) {
+            File target = new File(dir, ksId + suf);
+            if (target.isFile() && isInsideKeystoreRoots(target)) {
+                //noinspection ResultOfMethodCallIgnored
+                target.setWritable(true, false);
+                if (target.delete()) any = true;
+            }
+        }
+        return any;
+    }
+
+    private boolean isInsideKeystoreRoots(@NonNull File candidate) {
+        try {
+            String candCanon = candidate.getCanonicalPath();
+            String primaryCanon = mPrivateKeysRoot.getCanonicalPath();
+            if (candCanon.equals(primaryCanon) || candCanon.startsWith(primaryCanon + File.separator)) {
+                return true;
+            }
+            if (mLegacyKeysRoot != null) {
+                String legacyCanon = mLegacyKeysRoot.getCanonicalPath();
+                if (candCanon.equals(legacyCanon) || candCanon.startsWith(legacyCanon + File.separator)) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private static void writeKeystoreMetadataSidecar(@NonNull File projectKeyDir, @NonNull String id,
+                                                     @NonNull JSONObject sc) throws IOException {
+        File metaFile = new File(projectKeyDir, id + ".meta.json");
+        String serialized;
+        try {
+            serialized = sc.toString(2);
+        } catch (Exception e) {
+            serialized = sc.toString();
+        }
+        writeAtomicTextWithSync(metaFile, serialized);
+    }
+
+    @NonNull
+    private static String readMetaFileNameQuietly(@Nullable File dir, @NonNull String ksId) {
+        if (dir == null || ksId.isEmpty()) return "";
+        File meta = new File(dir, ksId + ".meta.json");
+        if (!meta.isFile()) return "";
+        try {
+            return new JSONObject(BuildRequirementDetector.readFileQuietly(meta)).optString("file_name", "");
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private static void writeAtomicTextWithSync(@NonNull File target, @NonNull String text) throws IOException {
+        File parent = target.getParentFile();
+        if (parent != null && !parent.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        File tmp = new File(parent, target.getName() + ".part." + System.nanoTime());
+        try (FileOutputStream fos = new FileOutputStream(tmp)) {
+            fos.write(text.getBytes(StandardCharsets.UTF_8));
+            fos.flush();
+            try {
+                fos.getFD().sync();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (target.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            target.delete();
+        }
+        if (!tmp.renameTo(target)) {
+            throw new IOException("Atomic rename failed for " + target.getAbsolutePath());
+        }
+    }
+
+    @NonNull
+    private static String resolveKeystoreExtension(@NonNull String fileName) {
+        String low = fileName.trim().toLowerCase(Locale.US);
+        for (String ext : KEYSTORE_EXTENSIONS) {
+            if (low.endsWith(ext)) return ext;
+        }
+        return ".p12";
+    }
+
+    @Nullable
+    private static String extractKeystoreIdIfBinary(@NonNull String fileName) {
+        String low = fileName.toLowerCase(Locale.US);
+        for (String ext : KEYSTORE_EXTENSIONS) {
+            if (low.endsWith(ext) && fileName.length() > ext.length()) {
+                return fileName.substring(0, fileName.length() - ext.length());
+            }
+        }
+        return null;
+    }
+
+    @Nullable
+    private static File findKeystoreFileById(@NonNull File dir, @NonNull String id) {
+        for (String ext : KEYSTORE_EXTENSIONS) {
+            File cand = new File(dir, id + ext);
+            if (cand.isFile() && cand.length() > 0) return cand;
+        }
+        return null;
     }
 
     @NonNull
     public JSONObject inspectKeystoreCertificate(@NonNull File ksFile, @Nullable String alias, @NonNull String storePassword) {
         JSONObject out = new JSONObject();
         try {
-            KeyStore ks = KeyStore.getInstance(ksFile.getName().endsWith(".jks") ? "JKS" : "PKCS12");
-            try (FileInputStream fis = new FileInputStream(ksFile)) {
-                ks.load(fis, storePassword.toCharArray());
+            String lowName = ksFile.getName().toLowerCase(Locale.US);
+            List<String> candidateTypes = (lowName.endsWith(".jks") || lowName.endsWith(".keystore"))
+                ? Arrays.asList("JKS", "PKCS12", "BKS")
+                : (lowName.endsWith(".bks")
+                    ? Arrays.asList("BKS", "PKCS12", "JKS")
+                    : Arrays.asList("PKCS12", "JKS", "BKS"));
+
+            KeyStore ks = null;
+            Exception lastErr = null;
+            char[] passChars = storePassword.toCharArray();
+            for (String ksType : candidateTypes) {
+                try {
+                    KeyStore probe = KeyStore.getInstance(ksType);
+                    try (FileInputStream fis = new FileInputStream(ksFile)) {
+                        probe.load(fis, passChars);
+                    }
+                    ks = probe;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                }
             }
-            String chosenAlias = alias;
-            if (chosenAlias == null || chosenAlias.isEmpty() || !ks.containsAlias(chosenAlias)) {
+            if (ks == null) {
+                out.put("valid", false);
+                out.put("error", lastErr != null && lastErr.getMessage() != null
+                    ? lastErr.getMessage() : "Unsupported keystore format or wrong password");
+                return out;
+            }
+
+            String chosenAlias = alias != null ? alias.trim() : "";
+            if (chosenAlias.isEmpty() || !ks.containsAlias(chosenAlias)) {
                 Enumeration<String> en = ks.aliases();
                 if (en.hasMoreElements()) chosenAlias = en.nextElement();
             }
-            Certificate cert = chosenAlias != null ? ks.getCertificate(chosenAlias) : null;
+            Certificate cert = !chosenAlias.isEmpty() ? ks.getCertificate(chosenAlias) : null;
             if (cert == null) {
                 out.put("valid", false);
                 out.put("error", "No certificate found for alias");
@@ -359,6 +762,7 @@ public final class ApkSigningAndAnalyzerManager {
             }
             out.put("valid", true);
             out.put("alias", chosenAlias);
+            out.put("store_type", ks.getType());
             out.put("sha256_fingerprint", fp.toString());
             if (cert instanceof X509Certificate) {
                 X509Certificate x = (X509Certificate) cert;
@@ -380,6 +784,10 @@ public final class ApkSigningAndAnalyzerManager {
     public File signReleaseArtifact(@NonNull String ownerId, @NonNull String projectId,
                                     @NonNull File unsignedArtifact, @NonNull String outputFormat) throws Exception {
         JSONObject sc = mDb.getSigningConfigForProject(projectId, ownerId);
+        if (sc == null) {
+            syncDiskKeystoresToDatabase();
+            sc = mDb.getSigningConfigForProject(projectId, ownerId);
+        }
         if (sc == null) {
             throw new IllegalStateException("No release signing keystore configured for this project. Configure one in Keystores and Signing.");
         }
@@ -522,10 +930,12 @@ public final class ApkSigningAndAnalyzerManager {
 
     @NonNull
     private static String findToolBinary(@NonNull String toolName) {
+        String javaHome = System.getProperty("java.home", "");
         File[] candidates = new File[] {
             new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/" + toolName),
+            new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "lib/jvm/java-21-openjdk/bin/" + toolName),
             new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "lib/jvm/java-17-openjdk/bin/" + toolName),
-            new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "lib/jvm/java-21-openjdk/bin/" + toolName)
+            new File(javaHome, "bin/" + toolName)
         };
         for (File f : candidates) {
             if (f.isFile()) return f.getAbsolutePath();

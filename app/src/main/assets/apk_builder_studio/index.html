@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#000000" />
-  <title>Hybrid Android APK Builder Studio</title>
+  <title>GitForge Studio</title>
+  <link rel="icon" type="image/png" href="/app-icon.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -13,9 +14,9 @@
     <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
     <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <div class="brand-badge">APK</div>
+        <div class="brand-badge"><img src="/app-icon.png" alt="App Icon" class="brand-badge-img" /></div>
         <div>
-          <div class="brand-title">Hybrid APK Studio</div>
+          <div class="brand-title">GitForge Studio</div>
           <div class="brand-sub">Global Cache · Real Gradle</div>
         </div>
       </div>
@@ -256,7 +257,7 @@
                   </div>
                   <div>
                     <label>Default Commit Message</label>
-                    <input id="ghDefaultMsg" class="input" value="Update project files from Hybrid APK Studio" />
+                    <input id="ghDefaultMsg" class="input" value="Update project files from GitForge Studio" />
                   </div>
                   <div>
                     <label>Commit Author Name</label>
@@ -755,7 +756,7 @@
                 <div><label>Store Password</label><input id="ksStorePass" type="password" class="input" placeholder="Min 6 chars" /></div>
                 <div><label>Key Password</label><input id="ksKeyPass" type="password" class="input" placeholder="Min 6 chars" /></div>
                 <div><label>Common Name (CN)</label><input id="ksCn" class="input" value="Android Developer" /></div>
-                <div><label>Organization (O)</label><input id="ksOrg" class="input" value="Hybrid APK Studio" /></div>
+                <div><label>Organization (O)</label><input id="ksOrg" class="input" value="GitForge Studio" /></div>
               </div>
               <button class="btn btn-primary mt-12" id="btnGenerateKeystore">🔐 Generate Isolated Keystore</button>
             </div>
@@ -1153,11 +1154,7 @@
 
   <!-- Draggable Floating AI Assistant Chat Head -->
   <button type="button" class="ai-chat-head" id="aiChatHeadFab" title="Open AI Assistant Overlay (drag to move)" aria-label="Open AI Assistant Overlay" aria-expanded="false">
-    <svg class="ai-fab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/>
-      <path d="M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9L19 15z"/>
-      <path d="M5 16l.6 1.4L7 18l-1.4.6L5 20l-.6-1.4L3 18l1.4-.6L5 16z"/>
-    </svg>
+    <img src="/ai-assistant-icon.png" alt="AI Assistant" class="ai-fab-icon" draggable="false" />
     <span class="ai-fab-status-dot dot dot-red" id="aiFabStatusDot"></span>
     <span class="ai-fab-badge" id="aiFabBadge" style="display:none">1</span>
   </button>
@@ -1168,7 +1165,7 @@
     <div class="ai-float-head">
       <div class="ai-float-title-wrap">
         <div class="toolbar-row" style="gap:6px">
-          <strong class="ai-float-title">✨ AI Assistant</strong>
+          <strong class="ai-float-title"><img src="/ai-assistant-icon.png" alt="" class="ai-float-title-icon" draggable="false" /> AI Assistant</strong>
           <span class="pill pill-muted mono" id="aiFloatRunBadge">Idle</span>
         </div>
         <div class="muted mono ai-float-sub" id="aiFloatSub">Configure API key to connect</div>

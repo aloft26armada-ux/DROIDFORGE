@@ -855,7 +855,7 @@ public final class AiAgentOrchestrator {
                 + " | Path: " + (projectDir != null ? projectDir.getAbsolutePath() : ""))
             : "Active Project: None selected.";
 
-        return "You are an autonomous Claude Code-style Android Engineer running directly inside Hybrid APK Studio on Android + Termux.\n"
+        return "You are an autonomous Claude Code-style Android Engineer running directly inside GitForge Studio on Android + Termux.\n"
             + projInfo + "\n\n"
             + "CORE PRINCIPLES (ACT LIKE CLAUDE CODE):\n"
             + "1. TAKE REAL ACTION — NEVER just tell the user that a file is missing or that they should create/download it themselves! Use your tools to ACTUALLY create missing files (write_file), download missing files/assets/libraries into the project (download_file or run_termux_command with curl/wget/git), generate debug keystores (run_termux_command with keytool), edit code (edit_file), and verify with Gradle (run_gradle_verify).\n"
